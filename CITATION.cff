@@ -8,8 +8,8 @@ authors:
 repository-code: 'https://github.com/avalonreset/legends-ambient-intelligence'
 url: 'https://github.com/avalonreset/legends-ambient-intelligence'
 license: MIT
-version: "0.1.6"
-date-released: '2026-11-21'
+version: "0.1.7"
+date-released: "2026-12-02"
 keywords:
   - ambient-audio
   - audio-capture
