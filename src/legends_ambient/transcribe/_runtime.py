@@ -7,6 +7,7 @@ import importlib.metadata
 import importlib.util
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -17,7 +18,30 @@ from ..ingest.sources import is_symlink_or_reparse
 
 MAX_CLI_STDIO_BYTES: Final[int] = 256 * 1024
 MAX_CLI_JSON_BYTES: Final[int] = 25 * 1024 * 1024
+MAX_JSON_DEPTH: Final[int] = 64
 MIN_BINARY_MODEL_BYTES: Final[int] = 64
+
+_JSON_STRUCT_TOKEN_RE: Final[re.Pattern[str]] = re.compile(
+    r'"(?:[^"\\]++|\\[\s\S])*+"?|[{\[\]}]'
+)
+
+
+def check_json_depth(text: str, *, max_depth: int = MAX_JSON_DEPTH) -> None:
+    """Reject JSON payloads whose container nesting exceeds max_depth in linear time.
+
+    Ensures deterministic nesting rejection across Python versions and OS C stack
+    sizes where C json.loads may parse 5000+ nested containers without RecursionError.
+    """
+    depth = 0
+    for match in _JSON_STRUCT_TOKEN_RE.finditer(text):
+        tok = match.group(0)
+        if tok in ("{", "["):
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting depth exceeds maximum allowed ({max_depth})")
+        elif tok in ("}", "]"):
+            if depth > 0:
+                depth -= 1
 
 FORBIDDEN_WINDOWS_EXEC_EXTENSIONS: Final[frozenset[str]] = frozenset(
     {".bat", ".cmd", ".ps1", ".vbs", ".ahk", ".js", ".wsf"}
@@ -46,10 +70,14 @@ def resolve_trusted_executable(
     """Resolve an executable on PATH without Windows CWD hijacking or script wrappers.
 
     When using the unmocked stdlib shutil.which, iterates explicit absolute PATH
-    entries directly, skipping empty/relative entries, symlink/junction directories,
-    and Path.cwd().resolve() on Windows, matching only .exe binaries on Windows.
-    Custom or mocked which_fn callables remain supported for unit tests while still
-    filtering forbidden Windows script wrapper extensions.
+    entries directly, rejecting empty, relative, and control-character entries,
+    and matching only .exe binaries on Windows while blocking script wrappers
+    (.bat, .cmd, .ps1, .vbs, .ahk, .js, .wsf) on both candidate and resolved paths.
+    Explicitly configured symlink/junction PATH directories (such as Linux /bin
+    usr-merge, Scoop current junctions, Nix profiles, and Homebrew) and sessions
+    whose CWD is explicitly listed on PATH (such as C:\\Windows\\System32) are
+    supported. Custom or mocked which_fn callables remain supported for unit tests
+    while still filtering forbidden Windows script wrapper extensions.
     """
     if (
         not isinstance(name, str)
@@ -81,12 +109,6 @@ def resolve_trusted_executable(
         return None
 
     is_windows = sys.platform == "win32"
-    cwd_norm: Optional[str] = None
-    if is_windows:
-        try:
-            cwd_norm = os.path.normcase(str(Path.cwd().resolve()))
-        except OSError:
-            cwd_norm = None
 
     if is_windows:
         if name.lower().endswith(".exe"):
@@ -98,22 +120,22 @@ def resolve_trusted_executable(
 
     for entry in raw_path.split(os.pathsep):
         cleaned = entry.strip().strip('"').strip()
-        if not cleaned or cleaned in (".", ".."):
+        if (
+            not cleaned
+            or cleaned in (".", "..")
+            or "\x00" in cleaned
+            or "\r" in cleaned
+            or "\n" in cleaned
+        ):
             continue
         dir_path = Path(cleaned)
         if not dir_path.is_absolute():
             continue
-        if is_symlink_or_reparse(dir_path):
-            continue
         try:
             if not dir_path.is_dir():
                 continue
-            resolved_dir = dir_path.resolve()
         except OSError:
             continue
-        if is_windows and cwd_norm is not None:
-            if os.path.normcase(str(resolved_dir)) == cwd_norm:
-                continue
 
         for cand_name in candidates:
             cand = dir_path / cand_name

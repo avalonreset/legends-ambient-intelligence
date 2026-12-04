@@ -1,7 +1,10 @@
 """Unit tests for content-addressable audio archiving and deduplication."""
 
+from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 
@@ -233,6 +236,115 @@ class TestArchiverEdge(unittest.TestCase):
                 archiver.archive([a1, a2], slug="cap-files", max_files=1)
             with self.assertRaises(ValueError):
                 archiver.archive([a1, a2], slug="cap-bytes", max_bytes=15)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows NTFS junction archiver regression test")
+    def test_windows_junction_cycle_known_hashes_and_date_dir_escape_refused(self):
+        import _winapi
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+
+            # (a) Nested junction cycle does not crash Archiver.get_known_hashes()
+            cycle_root = tmp_path / "cycle_archive"
+            cycle_root.mkdir()
+            valid_dir = cycle_root / "2026" / "09" / "24" / "valid"
+            valid_dir.mkdir(parents=True)
+            known_hash = "CD" * 32
+            (valid_dir / "manifest.json").write_text(
+                json.dumps({"recordings": [{"sha256": known_hash}]}),
+                encoding="utf-8",
+            )
+            loop_junc = cycle_root / "loop"
+            _winapi.CreateJunction(str(cycle_root), str(loop_junc))
+            try:
+                known = Archiver(archive_root=cycle_root).get_known_hashes()
+                self.assertEqual(known, {known_hash})
+            finally:
+                os.rmdir(loop_junc)
+
+            # (b) Intermediate date-directory junction -> external victim dir is refused
+            #     with zero external writes, subdirs, or deletes
+            src_dir = tmp_path / "source"
+            src_dir.mkdir()
+            src_wav = src_dir / "memo.wav"
+            src_wav.write_bytes(b"RIFF_ARCHIVE_ESCAPE_TEST")
+            audio = AudioFile.from_path(src_wav)
+
+            victim_dir = tmp_path / "victim_outside_archive"
+            victim_dir.mkdir()
+            canary = victim_dir / "canary.txt"
+            canary.write_bytes(b"DO_NOT_TOUCH")
+
+            now = datetime.now(timezone.utc)
+            year_str = now.strftime("%Y")
+            month_str = now.strftime("%m")
+
+            escape_root = tmp_path / "escape_archive"
+            escape_root.mkdir()
+            year_junc = escape_root / year_str
+            _winapi.CreateJunction(str(victim_dir), str(year_junc))
+            try:
+                archiver = Archiver(archive_root=escape_root)
+                with self.assertRaises(ValueError):
+                    archiver.archive([audio], slug="escape-year")
+                with self.assertRaises(ValueError):
+                    archiver.archive([audio], slug="escape-year", what_if=True)
+                self.assertEqual(list(victim_dir.iterdir()), [canary])
+                self.assertEqual(canary.read_bytes(), b"DO_NOT_TOUCH")
+            finally:
+                os.rmdir(year_junc)
+
+            # Also verify month-level intermediate junction is refused cleanly
+            (escape_root / year_str).mkdir()
+            month_junc = escape_root / year_str / month_str
+            _winapi.CreateJunction(str(victim_dir), str(month_junc))
+            try:
+                archiver = Archiver(archive_root=escape_root)
+                with self.assertRaises(ValueError):
+                    archiver.archive([audio], slug="escape-month")
+                self.assertEqual(list(victim_dir.iterdir()), [canary])
+                self.assertEqual(canary.read_bytes(), b"DO_NOT_TOUCH")
+            finally:
+                os.rmdir(month_junc)
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX symlink archiver regression test")
+    def test_posix_symlink_cycle_known_hashes_and_date_dir_escape_refused(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+
+            cycle_root = tmp_path / "cycle_archive"
+            cycle_root.mkdir()
+            valid_dir = cycle_root / "2026" / "09" / "24" / "valid"
+            valid_dir.mkdir(parents=True)
+            known_hash = "CD" * 32
+            (valid_dir / "manifest.json").write_text(
+                json.dumps({"recordings": [{"sha256": known_hash}]}),
+                encoding="utf-8",
+            )
+            os.symlink(cycle_root, cycle_root / "loop")
+            known = Archiver(archive_root=cycle_root).get_known_hashes()
+            self.assertEqual(known, {known_hash})
+
+            src_dir = tmp_path / "source"
+            src_dir.mkdir()
+            src_wav = src_dir / "memo.wav"
+            src_wav.write_bytes(b"RIFF_ARCHIVE_ESCAPE_TEST")
+            audio = AudioFile.from_path(src_wav)
+
+            victim_dir = tmp_path / "victim_outside_archive"
+            victim_dir.mkdir()
+            canary = victim_dir / "canary.txt"
+            canary.write_bytes(b"DO_NOT_TOUCH")
+
+            year_str = datetime.now(timezone.utc).strftime("%Y")
+            escape_root = tmp_path / "escape_archive"
+            escape_root.mkdir()
+            os.symlink(victim_dir, escape_root / year_str)
+            archiver = Archiver(archive_root=escape_root)
+            with self.assertRaises(ValueError):
+                archiver.archive([audio], slug="escape-year")
+            self.assertEqual(list(victim_dir.iterdir()), [canary])
+            self.assertEqual(canary.read_bytes(), b"DO_NOT_TOUCH")
 
 
 if __name__ == "__main__":

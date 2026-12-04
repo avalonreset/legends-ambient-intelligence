@@ -50,5 +50,6 @@ Issues = "https://github.com/avalonreset/legends-ambient-intelligence/issues"
 where = ["src"]
 
 [tool.pytest.ini_options]
+pythonpath = ["src"]
 testpaths = ["tests"]
 addopts = "-q"

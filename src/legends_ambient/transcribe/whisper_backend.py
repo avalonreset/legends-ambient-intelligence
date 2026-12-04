@@ -21,6 +21,7 @@ from ..ingest.sources import is_symlink_or_reparse
 from ._runtime import (
     MAX_CLI_JSON_BYTES,
     MAX_CLI_STDIO_BYTES,
+    check_json_depth,
     get_distribution_version,
     module_available,
     resolve_trusted_executable,
@@ -474,8 +475,10 @@ class WhisperTranscriber(Transcriber):
                 f"{label} output exceeds {MAX_CLI_JSON_BYTES} byte limit ({size} bytes): {json_path}"
             )
         try:
-            data = json.loads(json_path.read_text(encoding="utf-8-sig"))
-        except (json.JSONDecodeError, RecursionError, UnicodeDecodeError, OSError) as exc:
+            raw_text = json_path.read_text(encoding="utf-8-sig")
+            check_json_depth(raw_text)
+            data = json.loads(raw_text)
+        except (json.JSONDecodeError, RecursionError, UnicodeDecodeError, ValueError, OSError) as exc:
             raise RuntimeError(f"Cannot parse {label} JSON output {json_path}: {exc}") from exc
         if not isinstance(data, dict):
             raise RuntimeError(f"{label} JSON output must be an object: {json_path}")

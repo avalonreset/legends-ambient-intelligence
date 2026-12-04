@@ -23,6 +23,7 @@ from .doctor import Doctor
 from .ingest.device_source import DeviceSource, find_mounted_device, validate_device_label
 from .ingest.local_source import LocalDirectorySource
 from .ingest.sources import AudioFile, is_symlink_or_reparse, scan_audio_directory
+from .transcribe._runtime import check_json_depth
 from .transcribe.engine import Transcriber, TranscriptionResult
 from .transcribe.mock_backend import MockTranscriber
 from .transcribe.parakeet_backend import ParakeetTranscriber
@@ -505,8 +506,10 @@ def cmd_distill(args: argparse.Namespace) -> int:
 
     if transcript_path.suffix.lower() == ".json":
         try:
-            data = json.loads(transcript_path.read_text(encoding="utf-8-sig"))
-        except (json.JSONDecodeError, RecursionError, UnicodeDecodeError, OSError) as e:
+            raw_text = transcript_path.read_text(encoding="utf-8-sig")
+            check_json_depth(raw_text)
+            data = json.loads(raw_text)
+        except (json.JSONDecodeError, RecursionError, UnicodeDecodeError, ValueError, OSError) as e:
             print(f"Error: Cannot parse transcript JSON {transcript_path}: {e}", file=sys.stderr)
             return 1
         if not isinstance(data, dict):

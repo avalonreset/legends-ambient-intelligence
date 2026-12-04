@@ -282,6 +282,48 @@ class TestSourcesEdge(unittest.TestCase):
             finally:
                 os.rmdir(junc)
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows NTFS junction cycle regression test")
+    def test_windows_nested_junction_cycle_does_not_crash_scan(self):
+        import _winapi
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir) / "root"
+            root.mkdir()
+            (root / "good.wav").write_bytes(b"RIFF_GOOD")
+            sub = root / "sub"
+            sub.mkdir()
+            (sub / "nested.mp3").write_bytes(b"ID3_NESTED")
+
+            loop_top = root / "loop"
+            loop_sub = sub / "back"
+            _winapi.CreateJunction(str(root), str(loop_top))
+            _winapi.CreateJunction(str(root), str(loop_sub))
+            try:
+                found_deep = scan_audio_directory(root, recursive=True)
+                self.assertEqual([p.name for p in found_deep], ["good.wav", "nested.mp3"])
+                found_flat = scan_audio_directory(root, recursive=False)
+                self.assertEqual([p.name for p in found_flat], ["good.wav"])
+            finally:
+                os.rmdir(loop_sub)
+                os.rmdir(loop_top)
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX symlink cycle regression test")
+    def test_posix_nested_symlink_cycle_does_not_crash_scan(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir) / "root"
+            root.mkdir()
+            (root / "good.wav").write_bytes(b"RIFF_GOOD")
+            sub = root / "sub"
+            sub.mkdir()
+            (sub / "nested.mp3").write_bytes(b"ID3_NESTED")
+            os.symlink(root, root / "loop")
+            os.symlink(root, sub / "back")
+
+            found_deep = scan_audio_directory(root, recursive=True)
+            self.assertEqual([p.name for p in found_deep], ["good.wav", "nested.mp3"])
+            found_flat = scan_audio_directory(root, recursive=False)
+            self.assertEqual([p.name for p in found_flat], ["good.wav"])
+
     def test_reparse_tag_classification_spares_onedrive_and_blocks_surrogates(self):
         target = Path("dummy_path")
 

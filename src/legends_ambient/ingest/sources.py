@@ -157,17 +157,41 @@ def scan_audio_directory(
 
     base_resolved = directory.resolve()
     results: list[Path] = []
-    pattern = "**/*" if recursive else "*"
-    for item in directory.glob(pattern):
-        if _has_symlink_between(directory, item):
-            continue
-        if not item.is_file() or item.suffix.lower() not in SUPPORTED_AUDIO_EXTENSIONS:
-            continue
-        resolved = item.resolve()
-        if not resolved.is_relative_to(base_resolved):
-            continue
-        if resolved.suffix.lower() not in SUPPORTED_AUDIO_EXTENSIONS:
-            continue
-        results.append(resolved)
+    if recursive:
+        for dirpath, dirnames, filenames in os.walk(directory, followlinks=False):
+            current_dir = Path(dirpath)
+            dirnames[:] = sorted(
+                d for d in dirnames if not is_symlink_or_reparse(current_dir / d)
+            )
+            for fname in sorted(filenames):
+                item = current_dir / fname
+                if _has_symlink_between(directory, item):
+                    continue
+                try:
+                    if not item.is_file() or item.suffix.lower() not in SUPPORTED_AUDIO_EXTENSIONS:
+                        continue
+                    resolved = item.resolve()
+                except OSError:
+                    continue
+                if not resolved.is_relative_to(base_resolved):
+                    continue
+                if resolved.suffix.lower() not in SUPPORTED_AUDIO_EXTENSIONS:
+                    continue
+                results.append(resolved)
+    else:
+        for item in sorted(directory.iterdir(), key=lambda p: p.name):
+            if is_symlink_or_reparse(item):
+                continue
+            try:
+                if not item.is_file() or item.suffix.lower() not in SUPPORTED_AUDIO_EXTENSIONS:
+                    continue
+                resolved = item.resolve()
+            except OSError:
+                continue
+            if not resolved.is_relative_to(base_resolved):
+                continue
+            if resolved.suffix.lower() not in SUPPORTED_AUDIO_EXTENSIONS:
+                continue
+            results.append(resolved)
 
     return sorted(results, key=lambda p: (p.name, str(p)))

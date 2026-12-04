@@ -5,11 +5,18 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import shutil
 from typing import Optional, Sequence
 
-from .ingest.sources import AudioFile, compute_file_sha256, is_symlink_or_reparse
+from .ingest.sources import (
+    AudioFile,
+    _has_symlink_between,
+    compute_file_sha256,
+    is_symlink_or_reparse,
+)
+from .transcribe._runtime import check_json_depth
 
 DEFAULT_MAX_FILES = 150
 DEFAULT_MAX_BYTES = 2 * 1024 * 1024 * 1024
@@ -46,19 +53,32 @@ class Archiver:
         if is_symlink_or_reparse(self.archive_root) or not self.archive_root.is_dir():
             return known
 
-        for manifest_path in self.archive_root.glob("**/manifest.json"):
+        for dirpath, dirnames, filenames in os.walk(self.archive_root, followlinks=False):
+            current_dir = Path(dirpath)
+            dirnames[:] = sorted(
+                d for d in dirnames if not is_symlink_or_reparse(current_dir / d)
+            )
+            if "manifest.json" not in filenames:
+                continue
+            manifest_path = current_dir / "manifest.json"
             try:
-                if is_symlink_or_reparse(manifest_path):
+                if _has_symlink_between(self.archive_root, manifest_path):
                     continue
                 resolved = manifest_path.resolve()
                 if not resolved.is_relative_to(self.archive_root):
                     continue
                 if resolved.stat().st_size > MAX_MANIFEST_BYTES:
                     continue
-                data = json.loads(resolved.read_text(encoding="utf-8"))
+                raw_text = resolved.read_text(encoding="utf-8")
+                check_json_depth(raw_text)
+                data = json.loads(raw_text)
+                if not isinstance(data, dict):
+                    continue
                 for rec in data.get("recordings", []) or []:
+                    if not isinstance(rec, dict):
+                        continue
                     sha = rec.get("sha256")
-                    if sha:
+                    if isinstance(sha, str) and sha:
                         known.add(sha.upper())
             except Exception:
                 continue
@@ -105,10 +125,13 @@ class Archiver:
         now = datetime.now(timezone.utc)
         safe_slug = "".join(c if c.isalnum() else "-" for c in slug.lower()).strip("-") or "ingest"
         date_dir = self.archive_root / now.strftime("%Y") / now.strftime("%m") / now.strftime("%d")
+        if _has_symlink_between(self.archive_root, date_dir):
+            raise ValueError(f"Refusing symlink or junction in archive date path: {date_dir}")
+
         ingest_dir = date_dir / safe_slug
 
         counter = 1
-        while ingest_dir.exists():
+        while ingest_dir.exists() or is_symlink_or_reparse(ingest_dir):
             counter += 1
             ingest_dir = date_dir / f"{safe_slug}-{counter:02d}"
 
@@ -125,7 +148,19 @@ class Archiver:
             )
 
         raw_dir = ingest_dir / "raw"
+        if _has_symlink_between(self.archive_root, raw_dir):
+            raise ValueError(f"Refusing symlink or junction in archive destination path: {raw_dir}")
+
         raw_dir.mkdir(parents=True, exist_ok=True)
+
+        if _has_symlink_between(self.archive_root, raw_dir):
+            raise ValueError(f"Refusing symlink or junction created in archive path: {raw_dir}")
+        resolved_raw_dir = raw_dir.resolve()
+        resolved_ingest_dir = ingest_dir.resolve()
+        if not resolved_raw_dir.is_relative_to(self.archive_root) or not resolved_ingest_dir.is_relative_to(
+            self.archive_root
+        ):
+            raise ValueError(f"Refusing archive destination escaping archive_root: {raw_dir}")
 
         manifest_recordings: list[dict] = []
         checksum_lines: list[str] = []
@@ -154,7 +189,11 @@ class Archiver:
                 used_names.add(dest_name)
 
                 dest_file = raw_dir / dest_name
-                if is_symlink_or_reparse(dest_file) or not dest_file.resolve().is_relative_to(raw_dir.resolve()):
+                if (
+                    _has_symlink_between(self.archive_root, dest_file)
+                    or not dest_file.resolve().is_relative_to(self.archive_root)
+                    or not dest_file.resolve().is_relative_to(resolved_raw_dir)
+                ):
                     raise ValueError(f"Refusing unsafe destination path: {dest_file}")
                 shutil.copy2(audio.path, dest_file)
                 verified_hash = compute_file_sha256(dest_file)
@@ -183,10 +222,25 @@ class Archiver:
                 "recordings": manifest_recordings,
             }
 
+            for out_path in (manifest_path, sums_path):
+                if (
+                    _has_symlink_between(self.archive_root, out_path)
+                    or not out_path.resolve().is_relative_to(self.archive_root)
+                ):
+                    raise ValueError(f"Refusing unsafe archive metadata path: {out_path}")
+
             manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
             sums_path.write_text("\n".join(checksum_lines) + "\n", encoding="utf-8")
         except Exception:
-            shutil.rmtree(ingest_dir, ignore_errors=True)
+            try:
+                if (
+                    not _has_symlink_between(self.archive_root, ingest_dir)
+                    and ingest_dir.resolve().is_relative_to(self.archive_root)
+                    and ingest_dir.resolve() != self.archive_root
+                ):
+                    shutil.rmtree(ingest_dir, ignore_errors=True)
+            except OSError:
+                pass
             raise
 
         return IngestReceipt(

@@ -353,6 +353,12 @@ class TestCliDistill(unittest.TestCase):
             self.assertEqual(code_nest, 1)
             self.assertIn("Cannot parse", err_nest)
 
+            nested_obj = tmp_path / "nested_obj.json"
+            nested_obj.write_text('{"a":' * 100 + "1" + "}" * 100, encoding="utf-8")
+            code_obj, _, err_obj = _run(["--archive-root", tmp, "distill", str(nested_obj)])
+            self.assertEqual(code_obj, 1)
+            self.assertIn("Cannot parse", err_obj)
+
     def test_cli_catches_oserror_cleanly_across_subcommands(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)

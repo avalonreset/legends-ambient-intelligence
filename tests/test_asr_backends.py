@@ -17,7 +17,9 @@ from unittest import mock
 import wave
 
 from legends_ambient.transcribe._runtime import (
+    MAX_JSON_DEPTH,
     BoundedCommandResult,
+    check_json_depth,
     resolve_trusted_executable,
     run_bounded_subprocess,
     validate_model_file,
@@ -123,7 +125,10 @@ class TestBoundedSubprocess(unittest.TestCase):
             "/usr/bin/ffmpeg",
         )
 
-        # Real PATH scan skips empty, '.', relative dirs, and Windows CWD / script wrappers
+        # Real PATH scan:
+        # (a) untrusted CWD, relative entries, drive-relative, NUL, and script wrappers are never hijacked
+        # (b) explicit symlink/NTFS-junction PATH directory resolves cleanly
+        # (c) CWD explicitly listed on PATH (e.g. C:\Windows\System32) resolves cleanly
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             cwd_dir = tmp_path / "untrusted_cwd"
@@ -132,46 +137,124 @@ class TestBoundedSubprocess(unittest.TestCase):
             trusted_dir.mkdir()
             script_only_dir = tmp_path / "script_only"
             script_only_dir.mkdir()
+            junc_target = tmp_path / "junc_target"
+            junc_target.mkdir()
+            junc_dir = tmp_path / "junc_bin"
 
+            prev_cwd = os.getcwd()
             if sys.platform == "win32":
                 (cwd_dir / "ffmpeg.cmd").write_text("@echo evil\n", encoding="utf-8")
                 (cwd_dir / "ffmpeg.bat").write_text("@echo evil\n", encoding="utf-8")
                 (cwd_dir / "ffmpeg.exe").write_bytes(b"MZ_FAKE_CWD_EXE")
+                (script_only_dir / "ffmpeg.cmd").write_text("@echo evil\n", encoding="utf-8")
                 (script_only_dir / "whisper-cli.cmd").write_text("@echo evil\n", encoding="utf-8")
                 (script_only_dir / "whisper-cli.bat").write_text("@echo evil\n", encoding="utf-8")
                 trusted_exe = trusted_dir / "ffmpeg.exe"
                 trusted_exe.write_bytes(b"MZ_TRUSTED_EXE")
+                (junc_target / "ffmpeg.exe").write_bytes(b"MZ_JUNC_EXE")
+                (junc_target / "whisper-cli.cmd").write_text("@echo evil\n", encoding="utf-8")
 
                 import _winapi
 
-                junc_dir = tmp_path / "junc_bin"
-                junc_target = tmp_path / "junc_target"
-                junc_target.mkdir()
-                (junc_target / "ffmpeg.exe").write_bytes(b"MZ_JUNC_EXE")
                 _winapi.CreateJunction(str(junc_target), str(junc_dir))
-                prev_cwd = os.getcwd()
                 try:
+                    # (a) Untrusted CWD is never hijacked even with empty/relative/drive-rel PATH entries
                     os.chdir(cwd_dir)
                     fake_path = os.pathsep.join(
-                        ["", ".", "relative_bin", str(junc_dir), str(cwd_dir), str(script_only_dir), str(trusted_dir)]
+                        [
+                            "",
+                            ".",
+                            "..",
+                            "relative_bin",
+                            "C:drive_rel_bin",
+                            str(script_only_dir),
+                            str(trusted_dir),
+                        ]
                     )
                     with mock.patch.dict(os.environ, {"PATH": fake_path}):
-                        resolved = resolve_trusted_executable("ffmpeg")
-                        self.assertEqual(resolved, str(trusted_exe))
+                        self.assertEqual(resolve_trusted_executable("ffmpeg"), str(trusted_exe))
                         self.assertIsNone(resolve_trusted_executable("whisper-cli"))
+
+                    # NUL-containing PATH entries are skipped cleanly (mocked dict bypasses os.putenv)
+                    nul_path = os.pathsep.join(["C:\\bad\x00dir", str(trusted_dir)])
+                    with mock.patch("legends_ambient.transcribe._runtime.os.environ", {"PATH": nul_path}):
+                        self.assertEqual(resolve_trusted_executable("ffmpeg"), str(trusted_exe))
+
+                    # (b) Explicit NTFS junction PATH directory (Scoop/fnm/nvm-windows) resolves cleanly
+                    junc_path = os.pathsep.join([str(junc_dir), str(trusted_dir)])
+                    with mock.patch.dict(os.environ, {"PATH": junc_path}):
+                        self.assertEqual(
+                            resolve_trusted_executable("ffmpeg"),
+                            str(junc_dir / "ffmpeg.exe"),
+                        )
+                        self.assertIsNone(resolve_trusted_executable("whisper-cli"))
+
+                    # (c) CWD that is explicitly on PATH (e.g. elevated shell in System32) resolves cleanly
+                    os.chdir(trusted_dir)
+                    with mock.patch.dict(os.environ, {"PATH": str(trusted_dir)}):
+                        self.assertEqual(resolve_trusted_executable("ffmpeg"), str(trusted_exe))
                 finally:
                     os.chdir(prev_cwd)
                     os.rmdir(junc_dir)
             else:
+                (cwd_dir / "ffmpeg").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+                os.chmod(cwd_dir / "ffmpeg", 0o755)
                 trusted_bin = trusted_dir / "ffmpeg"
                 trusted_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
                 os.chmod(trusted_bin, 0o755)
                 (script_only_dir / "whisper-cli.cmd").write_text("echo evil\n", encoding="utf-8")
                 os.chmod(script_only_dir / "whisper-cli.cmd", 0o755)
-                fake_path = os.pathsep.join(["", ".", "relative_bin", str(script_only_dir), str(trusted_dir)])
-                with mock.patch.dict(os.environ, {"PATH": fake_path}):
-                    self.assertEqual(resolve_trusted_executable("ffmpeg"), str(trusted_bin))
-                    self.assertIsNone(resolve_trusted_executable("whisper-cli"))
+                junc_bin = junc_target / "ffmpeg"
+                junc_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                os.chmod(junc_bin, 0o755)
+                os.symlink(junc_target, junc_dir)
+                try:
+                    # (a) Untrusted CWD is never hijacked
+                    os.chdir(cwd_dir)
+                    fake_path = os.pathsep.join(
+                        [
+                            "",
+                            ".",
+                            "..",
+                            "relative_bin",
+                            str(script_only_dir),
+                            str(trusted_dir),
+                        ]
+                    )
+                    with mock.patch.dict(os.environ, {"PATH": fake_path}):
+                        self.assertEqual(resolve_trusted_executable("ffmpeg"), str(trusted_bin))
+                        self.assertIsNone(resolve_trusted_executable("whisper-cli"))
+
+                    # NUL-containing PATH entries are skipped cleanly
+                    nul_path = os.pathsep.join(["/bad\x00dir", str(trusted_dir)])
+                    with mock.patch("legends_ambient.transcribe._runtime.os.environ", {"PATH": nul_path}):
+                        self.assertEqual(resolve_trusted_executable("ffmpeg"), str(trusted_bin))
+
+                    # (b) Explicit symlink PATH directory (Linux usr-merge /bin, Nix profiles) resolves cleanly
+                    link_path = os.pathsep.join([str(junc_dir), str(trusted_dir)])
+                    with mock.patch.dict(os.environ, {"PATH": link_path}):
+                        self.assertEqual(resolve_trusted_executable("ffmpeg"), str(junc_dir / "ffmpeg"))
+
+                    # (c) CWD explicitly listed on PATH resolves cleanly
+                    os.chdir(trusted_dir)
+                    with mock.patch.dict(os.environ, {"PATH": str(trusted_dir)}):
+                        self.assertEqual(resolve_trusted_executable("ffmpeg"), str(trusted_bin))
+                finally:
+                    os.chdir(prev_cwd)
+
+    def test_check_json_depth_enforces_deterministic_limit(self):
+        check_json_depth("[" * MAX_JSON_DEPTH + "]" * MAX_JSON_DEPTH)
+        with self.assertRaises(ValueError):
+            check_json_depth("[" * (MAX_JSON_DEPTH + 1) + "]" * (MAX_JSON_DEPTH + 1))
+        with self.assertRaises(ValueError):
+            check_json_depth('{"a":' * (MAX_JSON_DEPTH + 1) + "1" + "}" * (MAX_JSON_DEPTH + 1))
+
+        # Brackets inside quoted strings (including escaped quotes/backslashes) do not count as depth
+        quoted_brackets = '{"text": "' + "[" * 200 + '\\"\\\\' + "{" * 200 + '"}'
+        check_json_depth(quoted_brackets)
+
+        # Unterminated escaped-quote payload scans in linear time without backtracking
+        check_json_depth('"' + '\\"' * 50000)
 
 
 class TestWhisperCliBackend(unittest.TestCase):
@@ -324,13 +407,19 @@ class TestWhisperCliBackend(unittest.TestCase):
                     res_env = t_env.transcribe(audio)
                 self.assertEqual(res_env.model, "whisper-cli-ggml-tiny")
 
-            # Deeply nested JSON from whisper-cli fails cleanly as RuntimeError (no RecursionError)
+            # Deeply nested JSON (arrays and objects) fails cleanly as RuntimeError
             nested_json = tmp_path / "nested.json"
             nested_json.write_text("[" * 5000 + "]" * 5000, encoding="utf-8")
             transcriber = WhisperTranscriber(model_name="base", runtime="whisper_cli")
             with self.assertRaises(RuntimeError) as ctx:
                 transcriber._read_bounded_json(nested_json, "whisper-cli")
             self.assertIn("Cannot parse whisper-cli JSON", str(ctx.exception))
+
+            nested_obj = tmp_path / "nested_obj.json"
+            nested_obj.write_text('{"a":' * 100 + "1" + "}" * 100, encoding="utf-8")
+            with self.assertRaises(RuntimeError) as ctx_obj:
+                transcriber._read_bounded_json(nested_obj, "whisper-cli")
+            self.assertIn("Cannot parse whisper-cli JSON", str(ctx_obj.exception))
 
     def test_whisper_cli_refuses_untrusted_model_html_stub_and_symlinks(self):
         with tempfile.TemporaryDirectory() as tmp:
