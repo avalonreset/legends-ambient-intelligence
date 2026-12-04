@@ -1,9 +1,15 @@
 """Unit tests for audio source scanning and timestamp parsing."""
 
 from datetime import datetime
+import errno
+import os
 from pathlib import Path
+import stat
+import sys
 import tempfile
+import types
 import unittest
+from unittest import mock
 
 from legends_ambient.ingest.device_source import (
     DeviceSource,
@@ -16,6 +22,7 @@ from legends_ambient.ingest.local_source import LocalDirectorySource
 from legends_ambient.ingest.sources import (
     AudioFile,
     compute_file_sha256,
+    is_symlink_or_reparse,
     parse_recording_timestamp,
     scan_audio_directory,
 )
@@ -250,6 +257,87 @@ class TestSourcesEdge(unittest.TestCase):
         for bad in ("../etc", "a/b", "a\\b", "C:drive", ""):
             with self.assertRaises(ValueError):
                 validate_device_label(bad)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows NTFS junction regression test")
+    def test_windows_real_ntfs_junction_detected_and_blocked(self):
+        import _winapi
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            external = tmp_path / "external_audio"
+            external.mkdir()
+            (external / "secret.wav").write_bytes(b"RIFF_SECRET")
+
+            root = tmp_path / "root"
+            root.mkdir()
+            junc = root / "linked_raw"
+            _winapi.CreateJunction(str(external), str(junc))
+            try:
+                self.assertTrue(is_symlink_or_reparse(junc))
+                self.assertEqual(scan_audio_directory(junc), [])
+                self.assertEqual(scan_audio_directory(root, recursive=True), [])
+                src = LocalDirectorySource(junc)
+                self.assertFalse(src.exists())
+                self.assertEqual(src.discover(), [])
+            finally:
+                os.rmdir(junc)
+
+    def test_reparse_tag_classification_spares_onedrive_and_blocks_surrogates(self):
+        target = Path("dummy_path")
+
+        # OneDrive cloud placeholder (0x9000001A), NTFS dedup (0x80000013), WOF (0x80000017) -> allowed
+        for benign_tag in (0x9000001A, 0x80000013, 0x80000017):
+            fake_st = types.SimpleNamespace(
+                st_mode=stat.S_IFREG | 0o644,
+                st_reparse_tag=benign_tag,
+                st_file_attributes=0x420,
+            )
+            with mock.patch("legends_ambient.ingest.sources.os.lstat", return_value=fake_st):
+                self.assertFalse(is_symlink_or_reparse(target), hex(benign_tag))
+
+        # NTFS junction / mount point (0xA0000003) and symlink (0xA000000C) -> refused
+        for surrogate_tag in (0xA0000003, 0xA000000C):
+            fake_st = types.SimpleNamespace(
+                st_mode=stat.S_IFDIR | 0o755,
+                st_reparse_tag=surrogate_tag,
+                st_file_attributes=0x410,
+            )
+            with mock.patch("legends_ambient.ingest.sources.os.lstat", return_value=fake_st):
+                self.assertTrue(is_symlink_or_reparse(target), hex(surrogate_tag))
+
+        # Fallback: st_reparse_tag == 0 with FILE_ATTRIBUTE_REPARSE_POINT (0x400) -> refused
+        fallback_st = types.SimpleNamespace(
+            st_mode=stat.S_IFDIR | 0o755,
+            st_reparse_tag=0,
+            st_file_attributes=0x400,
+        )
+        with mock.patch("legends_ambient.ingest.sources.os.lstat", return_value=fallback_st):
+            self.assertTrue(is_symlink_or_reparse(target))
+
+        # POSIX symlink mode bit -> refused
+        symlink_st = types.SimpleNamespace(st_mode=stat.S_IFLNK | 0o777)
+        with mock.patch("legends_ambient.ingest.sources.os.lstat", return_value=symlink_st):
+            self.assertTrue(is_symlink_or_reparse(target))
+
+        # Non-existent / invalid-name OSErrors return False; permission errors fail closed (True)
+        for err in (
+            FileNotFoundError(errno.ENOENT, "missing"),
+            NotADirectoryError(errno.ENOTDIR, "not a dir"),
+            OSError(errno.ENOENT, "enoent"),
+        ):
+            with mock.patch("legends_ambient.ingest.sources.os.lstat", side_effect=err):
+                self.assertFalse(is_symlink_or_reparse(target))
+
+        win_invalid = OSError("invalid name")
+        win_invalid.winerror = 123
+        with mock.patch("legends_ambient.ingest.sources.os.lstat", side_effect=win_invalid):
+            self.assertFalse(is_symlink_or_reparse(target))
+
+        with mock.patch(
+            "legends_ambient.ingest.sources.os.lstat",
+            side_effect=PermissionError(errno.EACCES, "denied"),
+        ):
+            self.assertTrue(is_symlink_or_reparse(target))
 
 
 if __name__ == "__main__":

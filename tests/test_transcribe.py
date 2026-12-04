@@ -273,6 +273,35 @@ class TestTranscribeEdge(unittest.TestCase):
                 write_transcript_artifacts(res, Path(tmp_dir), overwrite=False)
             write_transcript_artifacts(res, Path(tmp_dir), overwrite=True)
 
+    def test_writers_use_atomic_exclusive_mode_when_overwrite_false(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out_dir = Path(tmp_dir)
+            res = TranscriptionResult(
+                audio_path="",
+                filename="atomic.wav",
+                duration_seconds=1.0,
+                language="en",
+                text="hello atomic world",
+                segments=[],
+                model="mock-v1",
+            )
+            open_modes: list[str] = []
+            orig_open = Path.open
+
+            def spy_open(self_path, mode="r", *args, **kwargs):
+                if self_path.parent.resolve() == out_dir.resolve():
+                    open_modes.append(mode)
+                return orig_open(self_path, mode, *args, **kwargs)
+
+            with mock.patch.object(Path, "open", autospec=True, side_effect=spy_open):
+                write_transcript_artifacts(res, out_dir, overwrite=False)
+                write_transcript_index([res], out_dir / "index.md", overwrite=False)
+
+            self.assertEqual(open_modes, ["x", "x", "x", "x", "x", "x"])
+
+            with self.assertRaises(FileExistsError):
+                write_transcript_index([res], out_dir / "index.md", overwrite=False)
+
 
 if __name__ == "__main__":
     unittest.main()

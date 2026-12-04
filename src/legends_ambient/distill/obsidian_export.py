@@ -37,6 +37,24 @@ def _safe_file_slug(raw_slug: str) -> str:
     return cleaned[:120]
 
 
+def _write_text_safe(
+    path: Path,
+    content: str,
+    *,
+    overwrite: bool,
+    exists_error_message: str,
+) -> None:
+    """Write UTF-8 text atomically using exclusive creation ('x') when overwrite=False."""
+    if is_symlink_or_reparse(path):
+        raise ValueError(f"Refusing to write to symlinked note path: {path}")
+    mode = "w" if overwrite else "x"
+    try:
+        with path.open(mode, encoding="utf-8", newline="\n") as handle:
+            handle.write(content)
+    except FileExistsError as exc:
+        raise FileExistsError(exists_error_message) from exc
+
+
 def generate_obsidian_note(
     candidate: DistilledCandidate,
     result: TranscriptionResult,
@@ -49,8 +67,8 @@ def generate_obsidian_note(
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     raw_slug = note_slug or Path(result.filename).stem or "ambient-note"
     file_slug = _safe_file_slug(raw_slug)
-    display_slug = _one_line(raw_slug).replace('"', "'")
-    display_source = _one_line(result.filename).replace('"', "'")
+    display_slug = _one_line(raw_slug).replace("\\", "\\\\").replace('"', "'")
+    display_source = _one_line(result.filename).replace("\\", "\\\\").replace('"', "'")
 
     lines: list[str] = [
         "---",
@@ -122,10 +140,13 @@ def generate_obsidian_note(
             raise ValueError(f"Refusing to write to symlinked note path: {written_path}")
         if not written_path.resolve().is_relative_to(dest_dir):
             raise ValueError(f"Note path escapes vault directory: {written_path}")
-        if written_path.exists() and not overwrite:
-            raise FileExistsError(
+        _write_text_safe(
+            written_path,
+            content,
+            overwrite=overwrite,
+            exists_error_message=(
                 f"Refusing to overwrite existing Obsidian note without --overwrite: {written_path}"
-            )
-        written_path.write_text(content, encoding="utf-8")
+            ),
+        )
 
     return content, written_path

@@ -209,10 +209,10 @@ def cmd_status(args: argparse.Namespace) -> int:
     try:
         validate_device_label(args.device_label)
         archiver = Archiver(archive_root=args.archive_root)
-    except ValueError as e:
+        known = archiver.get_known_hashes()
+    except (ValueError, OSError) as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1
-    known = archiver.get_known_hashes()
     device = find_mounted_device(args.device_label)
 
     print("Legends Ambient Intelligence: Status")
@@ -227,25 +227,25 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     try:
         validate_device_label(args.device_label)
         archiver = Archiver(archive_root=args.archive_root)
-    except ValueError as e:
+    except (ValueError, OSError) as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1
     discovered_files: list[AudioFile] = []
     eject_fn = None
 
     if args.source:
-        if is_symlink_or_reparse(args.source):
-            print(f"Error: Refusing symlinked source directory: {args.source}", file=sys.stderr)
-            return 1
         try:
+            if is_symlink_or_reparse(args.source):
+                print(f"Error: Refusing symlinked source directory: {args.source}", file=sys.stderr)
+                return 1
             local_src = LocalDirectorySource(args.source)
-        except ValueError as e:
+            if not local_src.exists():
+                print(f"Error: Source directory does not exist: {args.source}", file=sys.stderr)
+                return 1
+            discovered_files = local_src.discover()
+        except (ValueError, OSError) as e:
             print(f"Error: {e}", file=sys.stderr)
             return 1
-        if not local_src.exists():
-            print(f"Error: Source directory does not exist: {args.source}", file=sys.stderr)
-            return 1
-        discovered_files = local_src.discover()
     elif args.device or not args.source:
         mount = find_mounted_device(args.device_label)
         if not mount:
@@ -254,10 +254,10 @@ def cmd_ingest(args: argparse.Namespace) -> int:
             return 1
         try:
             dev_src = DeviceSource(mount, volume_label=args.device_label)
-        except ValueError as e:
+            discovered_files = dev_src.discover()
+        except (ValueError, OSError) as e:
             print(f"Error: {e}", file=sys.stderr)
             return 1
-        discovered_files = dev_src.discover()
         if args.eject:
             eject_fn = dev_src.safe_eject
 
@@ -286,12 +286,16 @@ def cmd_ingest(args: argparse.Namespace) -> int:
 
 
 def cmd_transcribe(args: argparse.Namespace) -> int:
-    if is_symlink_or_reparse(args.target):
-        print(f"Error: Refusing symlinked target path: {args.target}", file=sys.stderr)
-        return 1
-    target = args.target.resolve()
-    if not target.exists():
-        print(f"Error: Target path does not exist: {target}", file=sys.stderr)
+    try:
+        if is_symlink_or_reparse(args.target):
+            print(f"Error: Refusing symlinked target path: {args.target}", file=sys.stderr)
+            return 1
+        target = args.target.resolve()
+        if not target.exists():
+            print(f"Error: Target path does not exist: {target}", file=sys.stderr)
+            return 1
+    except (ValueError, OSError) as e:
+        print(f"Error: {e}", file=sys.stderr)
         return 1
 
     transcriber: Transcriber
@@ -328,7 +332,7 @@ def cmd_transcribe(args: argparse.Namespace) -> int:
                 allow_custom_model=args.allow_custom_model,
                 model_dir=args.model_dir,
             )
-    except ValueError as e:
+    except (ValueError, OSError) as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1
 
@@ -368,17 +372,21 @@ def cmd_transcribe(args: argparse.Namespace) -> int:
         return 1
 
     files_to_transcribe: list[Path] = []
-    if target.is_file():
-        files_to_transcribe = [target]
-        output_dir = target.parent / "transcripts"
-    else:
-        raw_candidate = target / "raw"
-        if is_symlink_or_reparse(raw_candidate):
-            print(f"Error: Refusing symlinked raw directory: {raw_candidate}", file=sys.stderr)
-            return 1
-        raw_dir = raw_candidate if raw_candidate.is_dir() else target
-        files_to_transcribe = scan_audio_directory(raw_dir)
-        output_dir = target / "transcripts"
+    try:
+        if target.is_file():
+            files_to_transcribe = [target]
+            output_dir = target.parent / "transcripts"
+        else:
+            raw_candidate = target / "raw"
+            if is_symlink_or_reparse(raw_candidate):
+                print(f"Error: Refusing symlinked raw directory: {raw_candidate}", file=sys.stderr)
+                return 1
+            raw_dir = raw_candidate if raw_candidate.is_dir() else target
+            files_to_transcribe = scan_audio_directory(raw_dir)
+            output_dir = target / "transcripts"
+    except (ValueError, OSError) as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
 
     if not files_to_transcribe:
         print("No audio files found to transcribe.")
@@ -413,15 +421,15 @@ def cmd_recover(args: argparse.Namespace) -> int:
         return 1
     audio_files: list[AudioFile] = []
     if args.source:
-        if is_symlink_or_reparse(args.source):
-            print(f"Error: Refusing symlinked source directory: {args.source}", file=sys.stderr)
-            return 1
         try:
+            if is_symlink_or_reparse(args.source):
+                print(f"Error: Refusing symlinked source directory: {args.source}", file=sys.stderr)
+                return 1
             local_src = LocalDirectorySource(args.source)
-        except ValueError as e:
+            audio_files = local_src.discover()
+        except (ValueError, OSError) as e:
             print(f"Error: {e}", file=sys.stderr)
             return 1
-        audio_files = local_src.discover()
     elif args.device or not args.source:
         mount = find_mounted_device(args.device_label)
         if not mount:
@@ -429,10 +437,10 @@ def cmd_recover(args: argparse.Namespace) -> int:
             return 1
         try:
             dev_src = DeviceSource(mount, volume_label=args.device_label)
-        except ValueError as e:
+            audio_files = dev_src.discover()
+        except (ValueError, OSError) as e:
             print(f"Error: {e}", file=sys.stderr)
             return 1
-        audio_files = dev_src.discover()
 
     if not audio_files:
         print("No audio recordings found for prompt recovery analysis.")
@@ -440,22 +448,24 @@ def cmd_recover(args: argparse.Namespace) -> int:
 
     transcript_text: Optional[str] = None
     if args.transcript:
-        if is_symlink_or_reparse(args.transcript):
-            print(f"Error: Refusing symlinked transcript file: {args.transcript}", file=sys.stderr)
-            return 1
-        if args.transcript.is_file():
-            try:
-                size = args.transcript.stat().st_size
-                if size > MAX_TRANSCRIPT_BYTES:
-                    print(
-                        f"Error: Transcript file exceeds {MAX_TRANSCRIPT_BYTES} byte limit: {args.transcript}",
-                        file=sys.stderr,
-                    )
-                    return 1
-                transcript_text = args.transcript.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError) as e:
-                print(f"Error: Cannot read transcript file {args.transcript}: {e}", file=sys.stderr)
+        try:
+            if is_symlink_or_reparse(args.transcript):
+                print(f"Error: Refusing symlinked transcript file: {args.transcript}", file=sys.stderr)
                 return 1
+            if not args.transcript.is_file():
+                print(f"Error: Transcript file not found: {args.transcript}", file=sys.stderr)
+                return 1
+            size = args.transcript.stat().st_size
+            if size > MAX_TRANSCRIPT_BYTES:
+                print(
+                    f"Error: Transcript file exceeds {MAX_TRANSCRIPT_BYTES} byte limit: {args.transcript}",
+                    file=sys.stderr,
+                )
+                return 1
+            transcript_text = args.transcript.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError, ValueError) as e:
+            print(f"Error: Cannot read transcript file {args.transcript}: {e}", file=sys.stderr)
+            return 1
 
     plan = analyze_prompt_recovery(
         audio_files=audio_files,
@@ -469,17 +479,17 @@ def cmd_recover(args: argparse.Namespace) -> int:
 
 
 def cmd_distill(args: argparse.Namespace) -> int:
-    if is_symlink_or_reparse(args.transcript):
-        print(f"Error: Refusing symlinked transcript file: {args.transcript}", file=sys.stderr)
-        return 1
-    transcript_path = args.transcript.resolve()
-    if not transcript_path.is_file():
-        print(f"Error: Transcript file not found: {transcript_path}", file=sys.stderr)
-        return 1
     try:
+        if is_symlink_or_reparse(args.transcript):
+            print(f"Error: Refusing symlinked transcript file: {args.transcript}", file=sys.stderr)
+            return 1
+        transcript_path = args.transcript.resolve()
+        if not transcript_path.is_file():
+            print(f"Error: Transcript file not found: {transcript_path}", file=sys.stderr)
+            return 1
         size = transcript_path.stat().st_size
-    except OSError as e:
-        print(f"Error: Cannot stat transcript file {transcript_path}: {e}", file=sys.stderr)
+    except (ValueError, OSError) as e:
+        print(f"Error: Cannot access transcript file {args.transcript}: {e}", file=sys.stderr)
         return 1
     if size > MAX_TRANSCRIPT_BYTES:
         print(
@@ -495,8 +505,8 @@ def cmd_distill(args: argparse.Namespace) -> int:
 
     if transcript_path.suffix.lower() == ".json":
         try:
-            data = json.loads(transcript_path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, UnicodeDecodeError, OSError) as e:
+            data = json.loads(transcript_path.read_text(encoding="utf-8-sig"))
+        except (json.JSONDecodeError, RecursionError, UnicodeDecodeError, OSError) as e:
             print(f"Error: Cannot parse transcript JSON {transcript_path}: {e}", file=sys.stderr)
             return 1
         if not isinstance(data, dict):
@@ -514,7 +524,7 @@ def cmd_distill(args: argparse.Namespace) -> int:
         language = data.get("language", "en")
     else:
         try:
-            text = transcript_path.read_text(encoding="utf-8")
+            text = transcript_path.read_text(encoding="utf-8-sig")
         except (UnicodeDecodeError, OSError) as e:
             print(f"Error: Cannot read transcript file {transcript_path}: {e}", file=sys.stderr)
             return 1

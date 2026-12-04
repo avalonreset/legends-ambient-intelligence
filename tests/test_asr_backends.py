@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from array import array
 import json
 import os
 from pathlib import Path
@@ -15,15 +16,23 @@ import unittest
 from unittest import mock
 import wave
 
-from legends_ambient.transcribe._runtime import BoundedCommandResult, run_bounded_subprocess
+from legends_ambient.transcribe._runtime import (
+    BoundedCommandResult,
+    resolve_trusted_executable,
+    run_bounded_subprocess,
+    validate_model_file,
+)
 from legends_ambient.transcribe.engine import Transcriber
 from legends_ambient.transcribe.parakeet_backend import (
     ALLOWED_NEMO_PARAKEET_MODELS,
     ALLOWED_ONNX_PARAKEET_MODELS,
     ALLOWED_PARAKEET_MODELS,
     HYPERYAP_PARAKEET_PARITY_MAP,
+    AudioLimitExceededError,
     ParakeetTranscriber,
     SherpaOnnxParakeetTranscriber,
+    _decode_pcm_wav,
+    _load_audio_for_sherpa,
     detect_parakeet_runtimes,
     validate_sherpa_parakeet_model_dir,
 )
@@ -89,6 +98,81 @@ class TestBoundedSubprocess(unittest.TestCase):
                 timeout=0.15,
             )
 
+    def test_run_bounded_subprocess_rejects_windows_script_wrappers_and_closes_stdin(self):
+        with mock.patch("legends_ambient.transcribe._runtime.sys.platform", "win32"):
+            for ext in (".bat", ".cmd", ".ps1", ".vbs", ".ahk", ".js", ".wsf", ".CMD", ".bat."):
+                with self.assertRaises(ValueError):
+                    run_bounded_subprocess([f"C:\\tools\\wrapper{ext}", "--version"], timeout=5.0)
+
+        # Child reading stdin must immediately observe EOF (subprocess.DEVNULL)
+        res = run_bounded_subprocess(
+            [sys.executable, "-c", "import sys; data = sys.stdin.read(); sys.stdout.write(f'len={len(data)}')"],
+            timeout=10.0,
+        )
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(res.stdout, "len=0")
+
+    def test_resolve_trusted_executable_filters_scripts_and_prevents_cwd_hijack(self):
+        # Custom/mocked which_fn still rejects Windows script wrappers
+        for ext in (".bat", ".cmd", ".ps1", ".vbs", ".ahk", ".js", ".wsf", ".CMD"):
+            self.assertIsNone(
+                resolve_trusted_executable("ffmpeg", which_fn=lambda _n, e=ext: f"C:\\bin\\ffmpeg{e}")
+            )
+        self.assertEqual(
+            resolve_trusted_executable("ffmpeg", which_fn=lambda _n: "/usr/bin/ffmpeg"),
+            "/usr/bin/ffmpeg",
+        )
+
+        # Real PATH scan skips empty, '.', relative dirs, and Windows CWD / script wrappers
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cwd_dir = tmp_path / "untrusted_cwd"
+            cwd_dir.mkdir()
+            trusted_dir = tmp_path / "trusted_bin"
+            trusted_dir.mkdir()
+            script_only_dir = tmp_path / "script_only"
+            script_only_dir.mkdir()
+
+            if sys.platform == "win32":
+                (cwd_dir / "ffmpeg.cmd").write_text("@echo evil\n", encoding="utf-8")
+                (cwd_dir / "ffmpeg.bat").write_text("@echo evil\n", encoding="utf-8")
+                (cwd_dir / "ffmpeg.exe").write_bytes(b"MZ_FAKE_CWD_EXE")
+                (script_only_dir / "whisper-cli.cmd").write_text("@echo evil\n", encoding="utf-8")
+                (script_only_dir / "whisper-cli.bat").write_text("@echo evil\n", encoding="utf-8")
+                trusted_exe = trusted_dir / "ffmpeg.exe"
+                trusted_exe.write_bytes(b"MZ_TRUSTED_EXE")
+
+                import _winapi
+
+                junc_dir = tmp_path / "junc_bin"
+                junc_target = tmp_path / "junc_target"
+                junc_target.mkdir()
+                (junc_target / "ffmpeg.exe").write_bytes(b"MZ_JUNC_EXE")
+                _winapi.CreateJunction(str(junc_target), str(junc_dir))
+                prev_cwd = os.getcwd()
+                try:
+                    os.chdir(cwd_dir)
+                    fake_path = os.pathsep.join(
+                        ["", ".", "relative_bin", str(junc_dir), str(cwd_dir), str(script_only_dir), str(trusted_dir)]
+                    )
+                    with mock.patch.dict(os.environ, {"PATH": fake_path}):
+                        resolved = resolve_trusted_executable("ffmpeg")
+                        self.assertEqual(resolved, str(trusted_exe))
+                        self.assertIsNone(resolve_trusted_executable("whisper-cli"))
+                finally:
+                    os.chdir(prev_cwd)
+                    os.rmdir(junc_dir)
+            else:
+                trusted_bin = trusted_dir / "ffmpeg"
+                trusted_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                os.chmod(trusted_bin, 0o755)
+                (script_only_dir / "whisper-cli.cmd").write_text("echo evil\n", encoding="utf-8")
+                os.chmod(script_only_dir / "whisper-cli.cmd", 0o755)
+                fake_path = os.pathsep.join(["", ".", "relative_bin", str(script_only_dir), str(trusted_dir)])
+                with mock.patch.dict(os.environ, {"PATH": fake_path}):
+                    self.assertEqual(resolve_trusted_executable("ffmpeg"), str(trusted_bin))
+                    self.assertIsNone(resolve_trusted_executable("whisper-cli"))
+
 
 class TestWhisperCliBackend(unittest.TestCase):
     def test_detect_whisper_runtimes_prefers_whisper_cli_over_legacy(self):
@@ -142,7 +226,11 @@ class TestWhisperCliBackend(unittest.TestCase):
                             "tokens": [
                                 {"text": "[_BEG_]", "offsets": {"from": 0, "to": 0}, "p": 0.99},
                                 {"text": " Ship", "offsets": {"from": 100, "to": 400}, "p": 0.95},
-                                {"text": " offline", "offsets": {"from": 500, "to": 1200}, "p": 0.91},
+                                {"text": " off", "offsets": {"from": 500, "to": 700}, "p": 0.92},
+                                {"text": "line", "offsets": {"from": 700, "to": 1200}, "p": 0.90},
+                                {"text": " ASR", "offsets": {"from": 1200, "to": 1500}, "p": 0.96},
+                                {"text": ".", "offsets": {"from": 1500, "to": 1550}, "p": 0.98},
+                                {"text": "[_TT_250]", "offsets": {"from": 2500, "to": 2500}, "p": 0.99},
                             ],
                         },
                         {
@@ -174,14 +262,75 @@ class TestWhisperCliBackend(unittest.TestCase):
             self.assertEqual(captured_cmd[0], "/opt/bin/whisper-cli")
             self.assertEqual(captured_cmd[1:3], ["-m", str(ggml.resolve())])
             self.assertEqual(captured_cmd[3:5], ["-f", str(audio.resolve())])
-            self.assertIn("-oj", captured_cmd)
-            self.assertEqual(res.model, "whisper-cli-small.en")
+            self.assertIn("-ojf", captured_cmd)
+            self.assertNotIn("-oj", captured_cmd)
+            self.assertEqual(res.model, "whisper-cli-ggml-small.en-q8_0")
             self.assertEqual(res.language, "en")
             self.assertAlmostEqual(res.duration_seconds, 4.25, places=2)
             self.assertEqual(res.text, "Ship the offline ASR upgrade. Second segment from timestamps.")
             self.assertEqual(len(res.segments), 2)
-            self.assertEqual([w.word for w in res.segments[0].words], ["Ship", "offline"])
+            self.assertEqual([w.word for w in res.segments[0].words], ["Ship", "offline", "ASR."])
+            self.assertAlmostEqual(res.segments[0].words[1].start, 0.5, places=2)
+            self.assertAlmostEqual(res.segments[0].words[1].end, 1.2, places=2)
+            self.assertAlmostEqual(res.segments[0].words[1].confidence, 0.91, places=2)
             self.assertAlmostEqual(res.segments[1].start, 2.5, places=2)
+
+    def test_whisper_cli_env_model_precedence_and_deep_json_recursion_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            env_dir = tmp_path / "env_models"
+            env_dir.mkdir()
+            env_tiny = env_dir / "ggml-tiny.bin"
+            env_tiny.write_bytes(b"GGML_TINY_" + (b"\x01" * 128))
+
+            explicit_dir = tmp_path / "explicit_models"
+            explicit_dir.mkdir()
+            explicit_large = explicit_dir / "ggml-large-v3.bin"
+            explicit_large.write_bytes(b"GGML_LARGE_" + (b"\x02" * 128))
+
+            with mock.patch.dict(
+                os.environ, {"LEGENDS_AMBIENT_WHISPER_CLI_MODEL": str(env_tiny)}
+            ):
+                # Explicit --model-dir takes precedence over LEGENDS_AMBIENT_WHISPER_CLI_MODEL
+                chosen_dir = resolve_whisper_cli_model(
+                    model_name="large-v3", model_dir=explicit_dir
+                )
+                self.assertEqual(chosen_dir, explicit_large.resolve())
+
+                # When model_path and model_dir are both None, env model is used
+                chosen_env = resolve_whisper_cli_model(model_name="base")
+                self.assertEqual(chosen_env, env_tiny.resolve())
+
+                # Provenance stamps actual resolved_model.stem (ggml-tiny) when env model is used
+                audio = tmp_path / "env_memo.wav"
+                _write_pcm16_wav(audio)
+
+                def fake_run_env(cmd, *, timeout, max_output_bytes, env=None):
+                    of_idx = cmd.index("-of")
+                    Path(f"{cmd[of_idx + 1]}.json").write_text(
+                        json.dumps({"result": {"language": "en"}, "transcription": []}),
+                        encoding="utf-8",
+                    )
+                    return BoundedCommandResult(returncode=0, stdout="", stderr="")
+
+                with mock.patch.dict(sys.modules, {"faster_whisper": None}), mock.patch(
+                    "legends_ambient.transcribe.whisper_backend.shutil.which",
+                    side_effect=lambda name: "/opt/bin/whisper-cli" if name == "whisper-cli" else None,
+                ), mock.patch(
+                    "legends_ambient.transcribe.whisper_backend.run_bounded_subprocess",
+                    side_effect=fake_run_env,
+                ):
+                    t_env = WhisperTranscriber(model_name="large-v3", runtime="whisper_cli")
+                    res_env = t_env.transcribe(audio)
+                self.assertEqual(res_env.model, "whisper-cli-ggml-tiny")
+
+            # Deeply nested JSON from whisper-cli fails cleanly as RuntimeError (no RecursionError)
+            nested_json = tmp_path / "nested.json"
+            nested_json.write_text("[" * 5000 + "]" * 5000, encoding="utf-8")
+            transcriber = WhisperTranscriber(model_name="base", runtime="whisper_cli")
+            with self.assertRaises(RuntimeError) as ctx:
+                transcriber._read_bounded_json(nested_json, "whisper-cli")
+            self.assertIn("Cannot parse whisper-cli JSON", str(ctx.exception))
 
     def test_whisper_cli_refuses_untrusted_model_html_stub_and_symlinks(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -293,7 +442,28 @@ class TestWhisperCliBackend(unittest.TestCase):
                     transcriber.transcribe(audio)
                 self.assertIn("timed out", str(ctx.exception))
 
-            # Legacy whisper CLI fallback with offline=True sets HF_HUB_OFFLINE=1
+            # Legacy whisper CLI with offline=True refuses missing cached .pt before spawning
+            empty_cache = tmp_path / "empty_xdg_cache"
+            empty_cache.mkdir()
+            with mock.patch.dict(sys.modules, {"faster_whisper": None}), mock.patch.dict(
+                os.environ, {"XDG_CACHE_HOME": str(empty_cache)}
+            ), mock.patch(
+                "legends_ambient.transcribe.whisper_backend.shutil.which",
+                side_effect=lambda name: "/usr/bin/whisper" if name == "whisper" else None,
+            ), mock.patch(
+                "legends_ambient.transcribe.whisper_backend.run_bounded_subprocess",
+                side_effect=AssertionError("subprocess should not run when cached .pt is missing"),
+            ):
+                legacy_uncached = WhisperTranscriber(model_name="base", offline=True)
+                with self.assertRaises(RuntimeError) as ctx:
+                    legacy_uncached.transcribe(audio)
+                self.assertIn("base.pt", str(ctx.exception))
+
+            # Legacy whisper CLI fallback with offline=True succeeds when cached .pt exists
+            whisper_cache_dir = empty_cache / "whisper"
+            whisper_cache_dir.mkdir()
+            (whisper_cache_dir / "base.pt").write_bytes(b"PT_MODEL_BYTES")
+
             captured_env: list[dict | None] = []
             captured_cmd: list[str] = []
 
@@ -316,7 +486,9 @@ class TestWhisperCliBackend(unittest.TestCase):
                 )
                 return BoundedCommandResult(returncode=0, stdout="", stderr="")
 
-            with mock.patch.dict(sys.modules, {"faster_whisper": None}), mock.patch(
+            with mock.patch.dict(sys.modules, {"faster_whisper": None}), mock.patch.dict(
+                os.environ, {"XDG_CACHE_HOME": str(empty_cache)}
+            ), mock.patch(
                 "legends_ambient.transcribe.whisper_backend.shutil.which",
                 side_effect=lambda name: "/usr/bin/whisper" if name == "whisper" else None,
             ), mock.patch(
@@ -622,6 +794,116 @@ class TestSherpaOnnxParakeetBackend(unittest.TestCase):
                 self.assertIsNotNone(t_fused.availability_error)
                 assert t_fused.availability_error is not None
                 self.assertIn("fused HyperYap ONNX layout", t_fused.availability_error)
+
+    def test_sherpa_audio_limits_compact_array_ffmpeg_fs_and_tokens_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            wav_file = tmp_path / "sample.wav"
+            _write_pcm16_wav(wav_file, sample_rate=16000, channels=1, frames=400)
+
+            # 1. _decode_pcm_wav returns compact float32 array("f")
+            sr, samples, duration = _decode_pcm_wav(wav_file)
+            self.assertEqual(sr, 16000)
+            self.assertIsInstance(samples, array)
+            self.assertEqual(samples.typecode, "f")
+            self.assertEqual(len(samples), 400)
+            self.assertAlmostEqual(duration, 0.025, places=4)
+
+            # 2. Oversized WAV fails immediately with AudioLimitExceededError without calling ffmpeg
+            with mock.patch(
+                "legends_ambient.transcribe.parakeet_backend._MAX_WAV_BYTES", 512
+            ), mock.patch(
+                "legends_ambient.transcribe.parakeet_backend.shutil.which",
+                side_effect=AssertionError("ffmpeg should not be looked up for oversized WAV"),
+            ):
+                with self.assertRaises(AudioLimitExceededError):
+                    _load_audio_for_sherpa(wav_file)
+
+            # 3. Frame cap raises AudioLimitExceededError
+            with mock.patch(
+                "legends_ambient.transcribe.parakeet_backend._MAX_WAV_FRAMES", 100
+            ):
+                with self.assertRaises(AudioLimitExceededError):
+                    _load_audio_for_sherpa(wav_file)
+
+            # 4. ffmpeg conversion passes -fs <cap> and fails closed if output hits the cap
+            mp3_file = tmp_path / "long.mp3"
+            mp3_file.write_bytes(b"ID3_FAKE")
+            captured_cmds: list[list[str]] = []
+
+            def fake_ffmpeg_at_cap(cmd, *, timeout, max_output_bytes, env=None):
+                captured_cmds.append(list(cmd))
+                out_wav = Path(cmd[-1])
+                out_wav.write_bytes(b"\x00" * 2048)
+                return BoundedCommandResult(returncode=0, stdout="", stderr="")
+
+            with mock.patch(
+                "legends_ambient.transcribe.parakeet_backend._MAX_WAV_BYTES", 2048
+            ), mock.patch(
+                "legends_ambient.transcribe.parakeet_backend.shutil.which",
+                side_effect=lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else None,
+            ), mock.patch(
+                "legends_ambient.transcribe.parakeet_backend.run_bounded_subprocess",
+                side_effect=fake_ffmpeg_at_cap,
+            ):
+                with self.assertRaises(AudioLimitExceededError):
+                    _load_audio_for_sherpa(mp3_file)
+
+            self.assertEqual(len(captured_cmds), 1)
+            fs_idx = captured_cmds[0].index("-fs")
+            self.assertEqual(captured_cmds[0][fs_idx + 1], "2048")
+
+            # 5. validate_model_file max_bytes enforces tokens.txt upper bound
+            big_tokens_dir = _create_valid_sherpa_onnx_dir(
+                tmp_path, model_id="parakeet-tdt-0.6b-v3-int8"
+            )
+            (big_tokens_dir / "tokens.txt").write_text("a 0\n" * 64, encoding="utf-8")
+            with mock.patch(
+                "legends_ambient.transcribe.parakeet_backend._MAX_TOKENS_BYTES", 32
+            ):
+                with self.assertRaises(ValueError) as ctx:
+                    validate_sherpa_parakeet_model_dir(big_tokens_dir)
+                self.assertIn("maximum", str(ctx.exception))
+
+            with self.assertRaises(ValueError):
+                validate_model_file(
+                    big_tokens_dir / "tokens.txt", min_bytes=1, max_bytes=16, label="tokens"
+                )
+
+            # 6. _transcribe_sherpa_onnx falls back to .tolist() if accept_waveform rejects array("f")
+            received_types: list[type] = []
+
+            class ListOnlyStream:
+                def __init__(self) -> None:
+                    self.result = types.SimpleNamespace(text="List fallback ok", tokens=[], timestamps=[])
+
+                def accept_waveform(self, sample_rate: int, samples) -> None:
+                    if not isinstance(samples, list):
+                        raise TypeError("expected list")
+                    received_types.append(type(samples))
+
+            class ListOnlyRecognizer:
+                def create_stream(self):
+                    return ListOnlyStream()
+
+                def decode_stream(self, stream):
+                    return None
+
+            fake_sherpa = types.ModuleType("sherpa_onnx")
+            fake_sherpa.OfflineRecognizer = types.SimpleNamespace(
+                from_transducer=staticmethod(lambda **kwargs: ListOnlyRecognizer())
+            )
+            valid_dir = _create_valid_sherpa_onnx_dir(
+                tmp_path / "list_fallback", model_id="parakeet-tdt-0.6b-v3-int8"
+            )
+            with mock.patch.dict(sys.modules, {"sherpa_onnx": fake_sherpa}):
+                t_list = SherpaOnnxParakeetTranscriber(
+                    model_name="parakeet-tdt-0.6b-v3-int8",
+                    onnx_model_dir=valid_dir,
+                )
+                res_list = t_list.transcribe(wav_file)
+            self.assertEqual(res_list.text, "List fallback ok")
+            self.assertEqual(received_types, [list])
 
 
 if __name__ == "__main__":

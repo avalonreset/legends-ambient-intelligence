@@ -3,7 +3,9 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -212,6 +214,46 @@ class TestCliRecover(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("not found", err)
 
+    def test_recover_missing_transcript_fails_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src = tmp_path / "src"
+            src.mkdir()
+            (src / "a.wav").write_bytes(b"RIFF1")
+            missing_tx = tmp_path / "missing_transcript.txt"
+            code, _, err = _run([
+                "--archive-root", tmp, "recover",
+                "--source", str(src), "--transcript", str(missing_tx),
+            ])
+            self.assertEqual(code, 1)
+            self.assertIn("Transcript file not found", err)
+
+            # Passing a directory as --transcript also exits 1 cleanly
+            code_dir, _, err_dir = _run([
+                "--archive-root", tmp, "recover",
+                "--source", str(src), "--transcript", str(src),
+            ])
+            self.assertEqual(code_dir, 1)
+            self.assertIn("Transcript file not found", err_dir)
+
+    def test_recover_utf8_bom_transcript_triggers_continuation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src = tmp_path / "src"
+            src.mkdir()
+            (src / "a.wav").write_bytes(b"RIFF1")
+            (src / "b.wav").write_bytes(b"RIFF2")
+            bom_tx = tmp_path / "bom.txt"
+            bom_tx.write_bytes(b"\xef\xbb\xbfand then we continued speaking.")
+            code, out, err = _run([
+                "--archive-root", tmp, "recover",
+                "--source", str(src), "--transcript", str(bom_tx),
+            ])
+            self.assertEqual(code, 0, err)
+            plan = json.loads(out)
+            self.assertTrue(plan["starts_mid_thought"])
+            self.assertEqual(plan["status"], "include-predecessor-tail")
+
 
 class TestCliDistill(unittest.TestCase):
     def test_distill_missing_file(self):
@@ -286,6 +328,64 @@ class TestCliDistill(unittest.TestCase):
             ])
             self.assertEqual(code, 1)
             self.assertIn("Cannot write", err)
+
+    def test_distill_handles_utf8_bom_and_deeply_nested_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bom_json = tmp_path / "bom.json"
+            bom_json.write_bytes(
+                b'\xef\xbb\xbf{"text": "We decided to ship.", "duration_seconds": 1.0}'
+            )
+            code, out, err = _run(["--archive-root", tmp, "distill", str(bom_json)])
+            self.assertEqual(code, 0, err)
+            self.assertIn("We decided to ship.", out)
+            self.assertNotIn("\ufeff", out)
+
+            bom_txt = tmp_path / "bom.txt"
+            bom_txt.write_bytes(b"\xef\xbb\xbfWe decided to release today.")
+            code_txt, out_txt, err_txt = _run(["--archive-root", tmp, "distill", str(bom_txt)])
+            self.assertEqual(code_txt, 0, err_txt)
+            self.assertNotIn("\ufeff", out_txt)
+
+            nested_json = tmp_path / "nested.json"
+            nested_json.write_text("[" * 5000 + "]" * 5000, encoding="utf-8")
+            code_nest, _, err_nest = _run(["--archive-root", tmp, "distill", str(nested_json)])
+            self.assertEqual(code_nest, 1)
+            self.assertIn("Cannot parse", err_nest)
+
+    def test_cli_catches_oserror_cleanly_across_subcommands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            with mock.patch("legends_ambient.cli.Archiver", side_effect=PermissionError("denied")):
+                code_s, _, err_s = _run(["--archive-root", tmp, "status"])
+                code_i, _, err_i = _run(["--archive-root", tmp, "ingest", "--source", tmp])
+            self.assertEqual(code_s, 1)
+            self.assertIn("Error:", err_s)
+            self.assertEqual(code_i, 1)
+            self.assertIn("Error:", err_i)
+
+            with mock.patch(
+                "legends_ambient.cli.LocalDirectorySource.discover",
+                side_effect=PermissionError("denied"),
+            ):
+                code_r, _, err_r = _run(["--archive-root", tmp, "recover", "--source", tmp])
+            self.assertEqual(code_r, 1)
+            self.assertIn("Error:", err_r)
+
+            if sys.platform == "win32":
+                bad_path = str(tmp_path / "bad*name")
+                for argv in (
+                    ["--archive-root", tmp, "transcribe", bad_path, "--backend", "mock"],
+                    ["--archive-root", tmp, "distill", bad_path],
+                    ["--archive-root", tmp, "ingest", "--source", bad_path],
+                    ["--archive-root", tmp, "recover", "--source", bad_path],
+                ):
+                    code_b, out_b, err_b = _run(argv)
+                    self.assertEqual(code_b, 1, argv)
+                    self.assertTrue(
+                        err_b.startswith("Error:") or "No audio" in out_b,
+                        (argv, out_b, err_b),
+                    )
 
 
 class TestCliDoctorStatus(unittest.TestCase):
@@ -604,6 +704,52 @@ class TestCliDoctorStatus(unittest.TestCase):
             self.assertIn("Refusing symlinked source directory", err_i)
             self.assertEqual(code_r, 1)
             self.assertIn("Refusing symlinked source directory", err_r)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows NTFS junction CLI regression test")
+    def test_cli_transcribe_refuses_real_ntfs_junction_raw_and_transcripts(self):
+        import _winapi
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            victim_audio = tmp_path / "victim_audio"
+            victim_audio.mkdir()
+            (victim_audio / "private.wav").write_bytes(b"RIFF_PRIVATE")
+
+            victim_out = tmp_path / "victim_out"
+            victim_out.mkdir()
+
+            pkg = tmp_path / "pkg"
+            pkg.mkdir()
+            raw_junc = pkg / "raw"
+            _winapi.CreateJunction(str(victim_audio), str(raw_junc))
+            try:
+                code, _, err = _run(["transcribe", str(pkg), "--backend", "mock"])
+                self.assertEqual(code, 1)
+                self.assertIn("Refusing symlinked raw directory", err)
+            finally:
+                os.rmdir(raw_junc)
+
+            real_raw = pkg / "raw"
+            real_raw.mkdir()
+            (real_raw / "clip.wav").write_bytes(b"RIFF_CLIP")
+            tx_junc = pkg / "transcripts"
+            _winapi.CreateJunction(str(victim_out), str(tx_junc))
+            try:
+                code2, _, err2 = _run(["transcribe", str(pkg), "--backend", "mock", "--overwrite"])
+                self.assertEqual(code2, 1)
+                self.assertIn("Refusing symlinked transcript output directory", err2)
+                self.assertEqual(list(victim_out.iterdir()), [])
+            finally:
+                os.rmdir(tx_junc)
+
+    def test_release_hygiene_security_md_and_line_endings(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        security_text = (repo_root / "SECURITY.md").read_text(encoding="utf-8")
+        self.assertIn("| 0.2.x | Yes |", security_text)
+        gitattributes = (repo_root / ".gitattributes").read_text(encoding="utf-8")
+        self.assertNotIn("*.ps1", gitattributes)
+        for fname in ("MANIFEST.in", "NOTICE"):
+            self.assertNotIn(b"\r", (repo_root / fname).read_bytes(), fname)
 
 
 if __name__ == "__main__":

@@ -4,24 +4,51 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import errno
 import hashlib
+import os
 from pathlib import Path
 import re
-from typing import Optional
+import stat
+from typing import Final, Optional
 
 from ..config import SUPPORTED_AUDIO_EXTENSIONS
 
+_WIN_NONEXISTENT_ERRORS: Final[frozenset[int]] = frozenset({2, 3, 21, 53, 67, 123})
+_REPARSE_TAG_NAME_SURROGATE: Final[int] = 0x20000000
+_FILE_ATTRIBUTE_REPARSE_POINT: Final[int] = 0x400
+
 
 def is_symlink_or_reparse(path: Path) -> bool:
-    """Return True if path is a symbolic link or Windows junction/reparse point."""
+    """Return True if path is a symbolic link or Windows name-surrogate reparse point.
+
+    Inspects os.lstat(path) directly so NTFS directory junctions (0xA0000003) and
+    symlinks (0xA000000C) are detected consistently across Python 3.11-3.14 while
+    non-surrogate reparse points (such as OneDrive 0x9000001A, NTFS Dedup
+    0x80000013, and WOF 0x80000017) are permitted.
+    """
     try:
-        if path.is_symlink():
-            return True
-        is_junc = getattr(path, "is_junction", None)
-        if callable(is_junc) and is_junc():
-            return True
-    except OSError:
+        st = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+            return False
+        if getattr(exc, "winerror", None) in _WIN_NONEXISTENT_ERRORS:
+            return False
         return True
+
+    if stat.S_ISLNK(st.st_mode):
+        return True
+
+    reparse_tag = getattr(st, "st_reparse_tag", 0) or 0
+    if reparse_tag:
+        return bool(reparse_tag & _REPARSE_TAG_NAME_SURROGATE)
+
+    file_attrs = getattr(st, "st_file_attributes", 0) or 0
+    if file_attrs & _FILE_ATTRIBUTE_REPARSE_POINT:
+        return True
+
     return False
 
 

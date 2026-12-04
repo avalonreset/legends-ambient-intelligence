@@ -55,7 +55,16 @@ SKIP_DIRS = {
     ".ruff_cache",
 }
 
-TEXT_EXTS = {".py", ".md", ".toml", ".json", ".yml", ".yaml", ".cff", ".txt", ".in", ".svg"}
+TEXT_EXTS = {".py", ".md", ".toml", ".json", ".yml", ".yaml", ".cff", ".txt", ".in", ".svg", ".sh", ".cfg"}
+TEXT_FILENAMES = {
+    "LICENSE",
+    "NOTICE",
+    "CODEOWNERS",
+    ".gitattributes",
+    ".gitignore",
+    ".legends-module",
+    ".legends-router-pin",
+}
 
 FORBIDDEN_EXTS = {".ps1", ".bat", ".cmd", ".vbs", ".ahk", ".pem", ".key", ".p12", ".pfx"}
 
@@ -206,22 +215,25 @@ def main() -> int:
                 skill_files.append(rel)
             if path.suffix.lower() in FORBIDDEN_EXTS:
                 issues.append(f"Forbidden file extension in repo: {rel}")
-            if path.suffix.lower() in TEXT_EXTS:
+            if path.suffix.lower() in TEXT_EXTS or fn in TEXT_FILENAMES:
+                raw_bytes = path.read_bytes()
+                if b"\r" in raw_bytes:
+                    issues.append(f"CR/CRLF line ending found in {rel}")
                 try:
-                    text = path.read_text(encoding="utf-8")
+                    text = raw_bytes.decode("utf-8")
                 except UnicodeDecodeError:
                     issues.append(f"Non-UTF-8 file: {rel}")
                     continue
                 if "\ufffd" in text:
                     issues.append(f"Replacement character U+FFFD in {rel}")
-                if path.suffix.lower() == ".md":
-                    if "\u2014" in text or "\u2013" in text:
-                        issues.append(f"Em/en-dash found in markdown file: {rel}")
-                    check_markdown_links(path, text, issues)
                 if rel != "scripts/check_release.py":
+                    if "\u2014" in text or "\u2013" in text:
+                        issues.append(f"Em/en-dash found in text file: {rel}")
                     for pat in FORBIDDEN_PATTERNS:
                         if re.search(pat, text):
                             issues.append(f"Forbidden pattern {pat!r} matched in {rel}")
+                if path.suffix.lower() == ".md":
+                    check_markdown_links(path, text, issues)
 
     if skill_files != ["skills/cto-legends/SKILL.md"]:
         issues.append(f"One-Skill Rule violation: found SKILL.md at {skill_files}")

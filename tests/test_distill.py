@@ -1,6 +1,6 @@
 """Unit tests for prompt recovery, concept extraction, and Obsidian export."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 import os
 from pathlib import Path
 import tempfile
@@ -361,6 +361,128 @@ class TestPromptRecoveryEdge(unittest.TestCase):
         self.assertEqual(plan.clip_plan[0].tail_seconds, 0)
         self.assertEqual(plan.clip_plan[1].tail_seconds, 0)
 
+    def test_epoch_reset_1970_filenames_do_not_crash_on_windows(self):
+        a1 = AudioFile(
+            path=Path("dummy/19700101_000000.wav"),
+            filename="19700101_000000.wav",
+            size_bytes=10,
+            last_modified_iso="2026-12-03T10:00:00+00:00",
+            sha256="H1",
+            recording_start_iso="1970-01-01T00:00:00",
+        )
+        a2 = AudioFile(
+            path=Path("dummy/19700101_001500.wav"),
+            filename="19700101_001500.wav",
+            size_bytes=10,
+            last_modified_iso="2026-12-03T10:15:00+00:00",
+            sha256="H2",
+            recording_start_iso="1970-01-01T00:15:00",
+        )
+        plan = analyze_prompt_recovery([a1, a2])
+        self.assertEqual(plan.latest_file, "19700101_001500.wav")
+        self.assertEqual(plan.predecessor_file, "19700101_000000.wav")
+        self.assertFalse(plan.rollover_detected)
+
+    def test_dst_fallback_and_spring_forward_rollovers(self):
+        class FakeEasternTz(tzinfo):
+            """Deterministic US Eastern tzinfo for 2026 DST transitions (no tzdata needed)."""
+
+            def utcoffset(self, dt):
+                if dt is None:
+                    return timedelta(hours=-5)
+                naive = dt.replace(tzinfo=None)
+                spring_start = datetime(2026, 3, 8, 2, 0, 0)
+                spring_end = datetime(2026, 3, 8, 3, 0, 0)
+                fall_start = datetime(2026, 11, 1, 1, 0, 0)
+                fall_end = datetime(2026, 11, 1, 2, 0, 0)
+                if spring_start <= naive < spring_end:
+                    # Gap hour: fold=0 yields standard (-5), fold=1 yields daylight (-4)
+                    return timedelta(hours=-4 if dt.fold == 1 else -5)
+                if fall_start <= naive < fall_end:
+                    # Ambiguous hour: fold=0 yields daylight (-4), fold=1 yields standard (-5)
+                    return timedelta(hours=-5 if dt.fold == 1 else -4)
+                if spring_end <= naive < fall_start:
+                    return timedelta(hours=-4)
+                return timedelta(hours=-5)
+
+            def dst(self, dt):
+                return timedelta(hours=1) if self.utcoffset(dt) == timedelta(hours=-4) else timedelta(0)
+
+            def tzname(self, dt):
+                return "EDT" if self.utcoffset(dt) == timedelta(hours=-4) else "EST"
+
+        eastern = FakeEasternTz()
+
+        # 1. DST fall-back: Part 1 started 01:45 EDT (05:45 UTC), closed 01:00 EST (06:00 UTC);
+        #    Part 2 naive 2026-11-01T01:00:00 (fold=1 EST == 06:00 UTC), closed 06:15 UTC.
+        fb1 = AudioFile(
+            path=Path("dummy/20261101_014500_part1.wav"),
+            filename="20261101_014500_part1.wav",
+            size_bytes=1000,
+            last_modified_iso="2026-11-01T06:00:00+00:00",
+            sha256="FB1",
+            recording_start_iso="2026-11-01T01:45:00",
+        )
+        fb2 = AudioFile(
+            path=Path("dummy/20261101_010000_part2.wav"),
+            filename="20261101_010000_part2.wav",
+            size_bytes=1000,
+            last_modified_iso="2026-11-01T06:15:00+00:00",
+            sha256="FB2",
+            recording_start_iso="2026-11-01T01:00:00",
+        )
+        with mock.patch(
+            "legends_ambient.distill.prompt_recovery._resolve_local_tz", return_value=eastern
+        ):
+            fb_plan = analyze_prompt_recovery([fb1, fb2])
+        self.assertEqual(fb_plan.latest_file, "20261101_010000_part2.wav")
+        self.assertEqual(fb_plan.predecessor_file, "20261101_014500_part1.wav")
+        self.assertEqual(fb_plan.boundary_gap_seconds, 0.0)
+        self.assertTrue(fb_plan.rollover_detected)
+        self.assertEqual(fb_plan.status, "include-predecessor-tail")
+
+        # 2. DST spring-forward: non-DST hardware RTC writes 2026-03-08T02:15:00 (standard -05:00 == 07:15 UTC)
+        #    matching predecessor closed at 03:15 EDT (07:15 UTC).
+        sf1 = AudioFile(
+            path=Path("dummy/20260308_020000_part1.wav"),
+            filename="20260308_020000_part1.wav",
+            size_bytes=1000,
+            last_modified_iso="2026-03-08T07:15:00+00:00",
+            sha256="SF1",
+            recording_start_iso="2026-03-08T02:00:00",
+        )
+        sf2 = AudioFile(
+            path=Path("dummy/20260308_021500_part2.wav"),
+            filename="20260308_021500_part2.wav",
+            size_bytes=1000,
+            last_modified_iso="2026-03-08T07:30:00+00:00",
+            sha256="SF2",
+            recording_start_iso="2026-03-08T02:15:00",
+        )
+        with mock.patch(
+            "legends_ambient.distill.prompt_recovery._resolve_local_tz", return_value=eastern
+        ):
+            sf_plan = analyze_prompt_recovery([sf1, sf2])
+        self.assertEqual(sf_plan.boundary_gap_seconds, 0.0)
+        self.assertTrue(sf_plan.rollover_detected)
+        self.assertEqual(sf_plan.status, "include-predecessor-tail")
+
+    def test_continuation_handles_utf8_bom_and_so_cue(self):
+        pred = _make_audio("a.wav", datetime(2026, 9, 24, 8, 0, 0, tzinfo=timezone.utc), "H1")
+        latest = _make_audio("b.wav", datetime(2026, 9, 24, 10, 0, 0, tzinfo=timezone.utc), "H2")
+
+        bom_plan = analyze_prompt_recovery(
+            [pred, latest], latest_transcript_text="\ufeffand then we continued."
+        )
+        self.assertTrue(bom_plan.starts_mid_thought)
+        self.assertEqual(bom_plan.status, "include-predecessor-tail")
+
+        so_plan = analyze_prompt_recovery(
+            [pred, latest], latest_transcript_text="So we finalized the rollout."
+        )
+        self.assertTrue(so_plan.starts_mid_thought)
+        self.assertEqual(so_plan.status, "include-predecessor-tail")
+
 
 class TestConceptsEdge(unittest.TestCase):
     def test_empty_text_uses_default_summary(self):
@@ -467,6 +589,34 @@ class TestObsidianEdge(unittest.TestCase):
                     note_slug="CON",
                     overwrite=False,
                 )
+
+    def test_yaml_escapes_backslashes_before_quotes_and_uses_atomic_exclusive_open(self):
+        with tempfile.TemporaryDirectory() as tmp_vault:
+            vault = Path(tmp_vault)
+            candidate = extract_distilled_candidates("We decided to ship.")
+            res = self._result(filename='clip\\quoted"name.wav')
+
+            open_modes: list[str] = []
+            orig_open = Path.open
+
+            def spy_open(self_path, mode="r", *args, **kwargs):
+                if self_path.parent.resolve() == vault.resolve():
+                    open_modes.append(mode)
+                return orig_open(self_path, mode, *args, **kwargs)
+
+            with mock.patch.object(Path, "open", autospec=True, side_effect=spy_open):
+                content, written = generate_obsidian_note(
+                    candidate=candidate,
+                    result=res,
+                    vault_path=vault,
+                    note_slug='slug\\with"quote',
+                    overwrite=False,
+                )
+
+            self.assertIsNotNone(written)
+            self.assertEqual(open_modes, ["x"])
+            self.assertIn("title: \"Ambient Note: slug\\\\with'quote\"", content)
+            self.assertIn("source_audio: \"clip\\\\quoted'name.wav\"", content)
 
 
 if __name__ == "__main__":

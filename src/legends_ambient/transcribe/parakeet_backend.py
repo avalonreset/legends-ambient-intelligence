@@ -19,6 +19,7 @@ from ._runtime import (
     MAX_CLI_STDIO_BYTES,
     get_distribution_version,
     module_available,
+    resolve_trusted_executable,
     run_bounded_subprocess,
     validate_model_file,
     validate_safe_arg,
@@ -102,7 +103,13 @@ _JOINER_CANDIDATES: Final[tuple[str, ...]] = (
     "joiner.fp16.onnx",
 )
 _TOKENS_FILENAME: Final[str] = "tokens.txt"
-_MAX_WAV_BYTES: Final[int] = 512 * 1024 * 1024
+_MAX_TOKENS_BYTES: Final[int] = 16 * 1024 * 1024
+_MAX_WAV_BYTES: Final[int] = 128 * 1024 * 1024
+_MAX_WAV_FRAMES: Final[int] = 16000 * 3600
+
+
+class AudioLimitExceededError(ValueError):
+    """Raised when an audio input exceeds bounded decoding limits."""
 
 
 @dataclass(frozen=True)
@@ -195,6 +202,7 @@ def validate_sherpa_parakeet_model_dir(
         tokens = validate_model_file(
             tokens_cand,
             min_bytes=1,
+            max_bytes=_MAX_TOKENS_BYTES,
             label="Parakeet ONNX tokens file",
             root_dir=resolved_dir,
         )
@@ -373,11 +381,13 @@ def detect_parakeet_runtimes(
     )
 
 
-def _decode_pcm_wav(wav_path: Path) -> tuple[int, list[float], float]:
-    """Decode uncompressed PCM WAV into (sample_rate, mono_float32_samples, duration_seconds)."""
+def _decode_pcm_wav(wav_path: Path) -> tuple[int, array, float]:
+    """Decode uncompressed PCM WAV into (sample_rate, mono_float32_array, duration_seconds)."""
     size = wav_path.stat().st_size
     if size > _MAX_WAV_BYTES:
-        raise ValueError(f"WAV file exceeds {_MAX_WAV_BYTES} byte limit: {wav_path}")
+        raise AudioLimitExceededError(
+            f"WAV file exceeds {_MAX_WAV_BYTES} byte limit ({size} bytes): {wav_path}"
+        )
 
     with wave.open(str(wav_path), "rb") as wf:
         channels = wf.getnchannels()
@@ -389,59 +399,87 @@ def _decode_pcm_wav(wav_path: Path) -> tuple[int, list[float], float]:
             raise ValueError(f"Unsupported compressed WAV codec {comptype!r} in {wav_path.name}")
         if channels < 1 or sample_rate <= 0:
             raise ValueError(f"Invalid WAV header in {wav_path.name}")
-        raw = wf.readframes(nframes)
+        if sampwidth not in (1, 2, 3, 4):
+            raise ValueError(f"Unsupported WAV sample width {sampwidth} bytes in {wav_path.name}")
+        if nframes > _MAX_WAV_FRAMES:
+            raise AudioLimitExceededError(
+                f"WAV frame count ({nframes}) exceeds {_MAX_WAV_FRAMES} frame limit: {wav_path.name}"
+            )
+        max_possible_frames = size // (channels * sampwidth)
+        raw = wf.readframes(min(nframes, max_possible_frames))
 
     if not raw:
-        return sample_rate, [], 0.0
+        return sample_rate, array("f"), 0.0
 
     if sampwidth == 2:
         pcm = array("h")
         pcm.frombytes(raw)
+        del raw
         if sys.byteorder != "little":
             pcm.byteswap()
         mono = _downmix_scaled(pcm, channels, 32768.0)
+        del pcm
     elif sampwidth == 1:
         mono = _downmix_uint8(raw, channels)
+        del raw
     elif sampwidth == 3:
-        ints = [
-            int.from_bytes(raw[i : i + 3], byteorder="little", signed=True)
-            for i in range(0, len(raw) - (len(raw) % 3), 3)
-        ]
-        mono = _downmix_scaled(ints, channels, 8388608.0)
-    elif sampwidth == 4:
+        usable = len(raw) - (len(raw) % 3)
+        pcm24 = array(
+            "i",
+            (
+                int.from_bytes(raw[i : i + 3], byteorder="little", signed=True)
+                for i in range(0, usable, 3)
+            ),
+        )
+        del raw
+        mono = _downmix_scaled(pcm24, channels, 8388608.0)
+        del pcm24
+    else:
         pcm32 = array("i")
         pcm32.frombytes(raw)
+        del raw
         if sys.byteorder != "little":
             pcm32.byteswap()
         mono = _downmix_scaled(pcm32, channels, 2147483648.0)
-    else:
-        raise ValueError(f"Unsupported WAV sample width {sampwidth} bytes in {wav_path.name}")
+        del pcm32
+
+    if len(mono) > _MAX_WAV_FRAMES:
+        raise AudioLimitExceededError(
+            f"Decoded WAV frame count ({len(mono)}) exceeds {_MAX_WAV_FRAMES} frame limit: {wav_path.name}"
+        )
 
     duration = len(mono) / float(sample_rate) if sample_rate > 0 else 0.0
     return sample_rate, mono, duration
 
 
-def _downmix_scaled(samples, channels: int, scale: float) -> list[float]:
+def _downmix_scaled(samples, channels: int, scale: float) -> array:
     if channels == 1:
-        return [s / scale for s in samples]
+        inv = 1.0 / scale
+        return array("f", (s * inv for s in samples))
     total = len(samples) - (len(samples) % channels)
     inv = 1.0 / (scale * channels)
-    return [sum(samples[i : i + channels]) * inv for i in range(0, total, channels)]
+    return array(
+        "f",
+        (sum(samples[i : i + channels]) * inv for i in range(0, total, channels)),
+    )
 
 
-def _downmix_uint8(raw: bytes, channels: int) -> list[float]:
+def _downmix_uint8(raw: bytes, channels: int) -> array:
     if channels == 1:
-        return [(b - 128) / 128.0 for b in raw]
+        return array("f", ((b - 128) / 128.0 for b in raw))
     total = len(raw) - (len(raw) % channels)
     inv = 1.0 / (128.0 * channels)
-    return [sum(raw[i + c] - 128 for c in range(channels)) * inv for i in range(0, total, channels)]
+    return array(
+        "f",
+        (sum(raw[i + c] - 128 for c in range(channels)) * inv for i in range(0, total, channels)),
+    )
 
 
 def _load_audio_for_sherpa(
     audio_path: Path,
     *,
     timeout: float = 120.0,
-) -> tuple[int, list[float], float]:
+) -> tuple[int, array, float]:
     """Load WAV directly via stdlib wave, or normalize non-WAV audio via ffmpeg."""
     if is_symlink_or_reparse(audio_path):
         raise ValueError(f"Refusing symlinked audio input: {audio_path}")
@@ -452,10 +490,12 @@ def _load_audio_for_sherpa(
     if resolved.suffix.lower() == ".wav":
         try:
             return _decode_pcm_wav(resolved)
+        except AudioLimitExceededError:
+            raise
         except (wave.Error, ValueError):
             pass
 
-    ffmpeg_bin = shutil.which("ffmpeg")
+    ffmpeg_bin = resolve_trusted_executable("ffmpeg", which_fn=shutil.which)
     if ffmpeg_bin is None:
         raise RuntimeError(
             f"Audio file {audio_path.name!r} requires 16-bit PCM WAV input or ffmpeg on PATH "
@@ -479,6 +519,8 @@ def _load_audio_for_sherpa(
             "16000",
             "-sample_fmt",
             "s16",
+            "-fs",
+            str(_MAX_WAV_BYTES),
             "-f",
             "wav",
             str(tmp_wav),
@@ -496,6 +538,11 @@ def _load_audio_for_sherpa(
             raise RuntimeError(f"ffmpeg audio conversion failed: {detail}")
         if is_symlink_or_reparse(tmp_wav) or not tmp_wav.is_file():
             raise RuntimeError("ffmpeg did not produce a valid temporary WAV file.")
+        out_size = tmp_wav.stat().st_size
+        if out_size >= _MAX_WAV_BYTES:
+            raise AudioLimitExceededError(
+                f"Normalized WAV output hit {_MAX_WAV_BYTES} byte limit ({out_size} bytes): {audio_path.name}"
+            )
         return _decode_pcm_wav(tmp_wav)
 
 
@@ -793,7 +840,10 @@ class ParakeetTranscriber(Transcriber):
         )
 
         stream = recognizer.create_stream()
-        stream.accept_waveform(sample_rate, samples)
+        try:
+            stream.accept_waveform(sample_rate, samples)
+        except TypeError:
+            stream.accept_waveform(sample_rate, samples.tolist())
         recognizer.decode_stream(stream)
         result = stream.result
 

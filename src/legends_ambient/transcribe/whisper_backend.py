@@ -23,6 +23,7 @@ from ._runtime import (
     MAX_CLI_STDIO_BYTES,
     get_distribution_version,
     module_available,
+    resolve_trusted_executable,
     run_bounded_subprocess,
     validate_model_file,
     validate_safe_arg,
@@ -120,7 +121,9 @@ def resolve_whisper_cli_model(
     Returns the resolved Path if found, or None if no local model file is configured.
     Raises ValueError on symlinked or untrusted model paths.
     """
-    explicit_file = model_path if model_path is not None else get_default_whisper_cli_model()
+    explicit_file: Optional[Path] = model_path
+    if explicit_file is None and model_dir is None:
+        explicit_file = get_default_whisper_cli_model()
     if explicit_file is not None:
         if is_symlink_or_reparse(explicit_file):
             raise ValueError(f"Refusing symlinked whisper-cli model file: {explicit_file}")
@@ -191,6 +194,38 @@ def resolve_whisper_cli_model(
                     root_dir=resolved_dir,
                 )
 
+        if any_allowlisted and allow_custom_model:
+            for candidate in sorted(directory.glob("*.bin")):
+                if is_symlink_or_reparse(candidate):
+                    raise ValueError(f"Refusing symlinked whisper-cli model file: {candidate}")
+                if candidate.is_file():
+                    return validate_model_file(
+                        candidate,
+                        label="whisper-cli GGML model",
+                        root_dir=resolved_dir,
+                    )
+
+    return None
+
+
+def _find_legacy_whisper_cache_file(model_name: str) -> Optional[Path]:
+    """Locate a cached legacy openai-whisper .pt checkpoint under XDG_CACHE_HOME/whisper."""
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    cache_base = Path(xdg).expanduser() if xdg else (Path.home() / ".cache")
+    cache_dir = cache_base / "whisper"
+    if is_symlink_or_reparse(cache_dir) or not cache_dir.is_dir():
+        return None
+    names = [f"{model_name}.pt"]
+    if model_name == "large":
+        names.append("large-v3.pt")
+    elif model_name == "turbo":
+        names.append("large-v3-turbo.pt")
+    for fname in names:
+        cand = cache_dir / fname
+        if is_symlink_or_reparse(cand):
+            raise ValueError(f"Refusing symlinked legacy whisper cache file: {cand}")
+        if cand.is_file():
+            return cand
     return None
 
 
@@ -204,8 +239,8 @@ def detect_whisper_runtimes(
     """Probe available local Whisper runtimes without spawning binaries or network calls."""
     fw_installed = module_available("faster_whisper")
     fw_version = get_distribution_version("faster-whisper") if fw_installed else None
-    cli_bin = shutil.which("whisper-cli")
-    legacy_bin = shutil.which("whisper")
+    cli_bin = resolve_trusted_executable("whisper-cli", which_fn=shutil.which)
+    legacy_bin = resolve_trusted_executable("whisper", which_fn=shutil.which)
 
     cli_model: Optional[Path] = None
     cli_model_error: Optional[str] = None
@@ -309,15 +344,23 @@ class WhisperTranscriber(Transcriber):
         if self.runtime == "faster_whisper":
             return "faster_whisper" if module_available("faster_whisper") else None
         if self.runtime == "whisper_cli":
-            return "whisper_cli" if shutil.which("whisper-cli") is not None else None
+            return (
+                "whisper_cli"
+                if resolve_trusted_executable("whisper-cli", which_fn=shutil.which) is not None
+                else None
+            )
         if self.runtime == "whisper_legacy_cli":
-            return "whisper_legacy_cli" if shutil.which("whisper") is not None else None
+            return (
+                "whisper_legacy_cli"
+                if resolve_trusted_executable("whisper", which_fn=shutil.which) is not None
+                else None
+            )
 
         if module_available("faster_whisper"):
             return "faster_whisper"
-        if shutil.which("whisper-cli") is not None:
+        if resolve_trusted_executable("whisper-cli", which_fn=shutil.which) is not None:
             return "whisper_cli"
-        if shutil.which("whisper") is not None:
+        if resolve_trusted_executable("whisper", which_fn=shutil.which) is not None:
             return "whisper_legacy_cli"
         return None
 
@@ -339,7 +382,7 @@ class WhisperTranscriber(Transcriber):
                 )
 
         if self.runtime in ("auto", "whisper_cli"):
-            whisper_cli_bin = shutil.which("whisper-cli")
+            whisper_cli_bin = resolve_trusted_executable("whisper-cli", which_fn=shutil.which)
             if whisper_cli_bin is not None:
                 if self.runtime == "whisper_cli":
                     return self._transcribe_whisper_cli(whisper_cli_bin, audio_path)
@@ -351,7 +394,10 @@ class WhisperTranscriber(Transcriber):
                     model_path=self.model_path,
                     allow_custom_model=self.allow_custom_model,
                 )
-                if resolved_model is not None or shutil.which("whisper") is None:
+                if (
+                    resolved_model is not None
+                    or resolve_trusted_executable("whisper", which_fn=shutil.which) is None
+                ):
                     return self._transcribe_whisper_cli(
                         whisper_cli_bin,
                         audio_path,
@@ -363,7 +409,7 @@ class WhisperTranscriber(Transcriber):
                 )
 
         if self.runtime in ("auto", "whisper_legacy_cli"):
-            whisper_bin = shutil.which("whisper")
+            whisper_bin = resolve_trusted_executable("whisper", which_fn=shutil.which)
             if whisper_bin is not None:
                 return self._transcribe_legacy_cli(whisper_bin, audio_path)
             if self.runtime == "whisper_legacy_cli":
@@ -427,7 +473,10 @@ class WhisperTranscriber(Transcriber):
             raise RuntimeError(
                 f"{label} output exceeds {MAX_CLI_JSON_BYTES} byte limit ({size} bytes): {json_path}"
             )
-        data = json.loads(json_path.read_text(encoding="utf-8"))
+        try:
+            data = json.loads(json_path.read_text(encoding="utf-8-sig"))
+        except (json.JSONDecodeError, RecursionError, UnicodeDecodeError, OSError) as exc:
+            raise RuntimeError(f"Cannot parse {label} JSON output {json_path}: {exc}") from exc
         if not isinstance(data, dict):
             raise RuntimeError(f"{label} JSON output must be an object: {json_path}")
         return data
@@ -472,7 +521,7 @@ class WhisperTranscriber(Transcriber):
                 str(resolved_model),
                 "-f",
                 str(resolved_audio),
-                "-oj",
+                "-ojf",
                 "-of",
                 str(output_prefix),
             ]
@@ -528,12 +577,49 @@ class WhisperTranscriber(Transcriber):
                 words: list[WordTiming] = []
                 raw_tokens = entry.get("tokens")
                 if isinstance(raw_tokens, list):
+                    cur_pieces: list[str] = []
+                    cur_start: Optional[float] = None
+                    cur_end: float = 0.0
+                    cur_probs: list[float] = []
+
+                    def _flush_word() -> None:
+                        nonlocal cur_pieces, cur_start, cur_end, cur_probs
+                        if cur_pieces and cur_start is not None:
+                            avg_conf = (
+                                sum(cur_probs) / len(cur_probs) if cur_probs else 1.0
+                            )
+                            words.append(
+                                WordTiming(
+                                    word="".join(cur_pieces),
+                                    start=cur_start,
+                                    end=max(cur_start, cur_end),
+                                    confidence=avg_conf,
+                                )
+                            )
+                        cur_pieces = []
+                        cur_start = None
+                        cur_end = 0.0
+                        cur_probs = []
+
                     for tok in raw_tokens:
                         if not isinstance(tok, dict):
                             continue
-                        tok_text = str(tok.get("text", "")).strip()
-                        if not tok_text or (tok_text.startswith("[") and tok_text.endswith("]")):
+                        raw_tok = str(tok.get("text", ""))
+                        tok_text = raw_tok.strip()
+                        if not tok_text:
+                            if raw_tok:
+                                _flush_word()
                             continue
+                        if tok_text.startswith("[") and tok_text.endswith("]"):
+                            _flush_word()
+                            continue
+                        starts_word = raw_tok[0].isspace() or raw_tok.startswith("\u2581")
+                        piece = tok_text.lstrip("\u2581")
+                        if not piece:
+                            if starts_word:
+                                _flush_word()
+                            continue
+
                         tok_offsets = (
                             tok.get("offsets") if isinstance(tok.get("offsets"), dict) else {}
                         )
@@ -548,14 +634,17 @@ class WhisperTranscriber(Transcriber):
                         else:
                             t_start = _parse_whisper_timestamp(str(tok_ts.get("from", "")))
                             t_end = max(t_start, _parse_whisper_timestamp(str(tok_ts.get("to", ""))))
-                        words.append(
-                            WordTiming(
-                                word=tok_text,
-                                start=t_start,
-                                end=t_end,
-                                confidence=float(tok.get("p", 1.0)),
-                            )
-                        )
+                        t_prob = float(tok.get("p", 1.0))
+
+                        if starts_word and cur_pieces:
+                            _flush_word()
+                        if cur_start is None:
+                            cur_start = t_start
+                        cur_pieces.append(piece)
+                        cur_end = max(cur_end, t_end)
+                        cur_probs.append(t_prob)
+
+                    _flush_word()
 
                 segments.append(
                     TranscriptSegment(
@@ -574,7 +663,7 @@ class WhisperTranscriber(Transcriber):
                 language=language,
                 text=" ".join(text_parts),
                 segments=segments,
-                model=f"whisper-cli-{self.model_name}",
+                model=f"whisper-cli-{resolved_model.stem}",
             )
 
     def _transcribe_legacy_cli(self, whisper_bin: str, audio_path: Path) -> TranscriptionResult:
@@ -584,6 +673,16 @@ class WhisperTranscriber(Transcriber):
         if not resolved_audio.is_file():
             raise FileNotFoundError(f"Audio file not found: {resolved_audio}")
         validate_safe_arg(str(resolved_audio), "audio input path")
+
+        if self.offline and not self.allow_custom_model:
+            cached_pt = _find_legacy_whisper_cache_file(self.model_name)
+            if cached_pt is None:
+                xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+                cache_dir = (Path(xdg).expanduser() if xdg else (Path.home() / ".cache")) / "whisper"
+                raise RuntimeError(
+                    f"Offline legacy whisper CLI requires cached model '{self.model_name}.pt' "
+                    f"in {cache_dir} (refusing network download under --offline)."
+                )
 
         env = None
         if self.offline:

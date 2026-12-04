@@ -52,6 +52,24 @@ def format_timestamp_vtt(seconds: float) -> str:
     return f"{hrs:02d}:{mins:02d}:{secs:02d}.{millis:03d}"
 
 
+def _write_text_safe(
+    path: Path,
+    content: str,
+    *,
+    overwrite: bool,
+    exists_error_message: str,
+) -> None:
+    """Write UTF-8 text atomically using exclusive creation ('x') when overwrite=False."""
+    if is_symlink_or_reparse(path):
+        raise ValueError(f"Refusing symlinked transcript output path: {path}")
+    mode = "w" if overwrite else "x"
+    try:
+        with path.open(mode, encoding="utf-8", newline="\n") as handle:
+            handle.write(content)
+    except FileExistsError as exc:
+        raise FileExistsError(exists_error_message) from exc
+
+
 def write_transcript_artifacts(
     result: TranscriptionResult,
     output_dir: Path,
@@ -83,7 +101,12 @@ def write_transcript_artifacts(
             )
 
     # TXT
-    txt_path.write_text(result.text.strip() + "\n", encoding="utf-8")
+    _write_text_safe(
+        txt_path,
+        result.text.strip() + "\n",
+        overwrite=overwrite,
+        exists_error_message=f"Refusing to overwrite existing transcript artifact without --overwrite: {txt_path}",
+    )
     paths["txt"] = txt_path
 
     # JSON
@@ -104,7 +127,12 @@ def write_transcript_artifacts(
             for s in result.segments
         ],
     }
-    json_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    _write_text_safe(
+        json_path,
+        json.dumps(data, indent=2) + "\n",
+        overwrite=overwrite,
+        exists_error_message=f"Refusing to overwrite existing transcript artifact without --overwrite: {json_path}",
+    )
     paths["json"] = json_path
 
     # SRT
@@ -114,7 +142,12 @@ def write_transcript_artifacts(
         srt_lines.append(f"{format_timestamp_srt(seg.start)} --> {format_timestamp_srt(seg.end)}")
         srt_lines.append(seg.text.strip())
         srt_lines.append("")
-    srt_path.write_text("\n".join(srt_lines), encoding="utf-8")
+    _write_text_safe(
+        srt_path,
+        "\n".join(srt_lines),
+        overwrite=overwrite,
+        exists_error_message=f"Refusing to overwrite existing transcript artifact without --overwrite: {srt_path}",
+    )
     paths["srt"] = srt_path
 
     # VTT
@@ -123,7 +156,12 @@ def write_transcript_artifacts(
         vtt_lines.append(f"{format_timestamp_vtt(seg.start)} --> {format_timestamp_vtt(seg.end)}")
         vtt_lines.append(seg.text.strip())
         vtt_lines.append("")
-    vtt_path.write_text("\n".join(vtt_lines), encoding="utf-8")
+    _write_text_safe(
+        vtt_path,
+        "\n".join(vtt_lines),
+        overwrite=overwrite,
+        exists_error_message=f"Refusing to overwrite existing transcript artifact without --overwrite: {vtt_path}",
+    )
     paths["vtt"] = vtt_path
 
     # words.json
@@ -136,7 +174,12 @@ def write_transcript_artifacts(
                 "end": w.end,
                 "confidence": w.confidence,
             })
-    words_path.write_text(json.dumps(all_words, indent=2) + "\n", encoding="utf-8")
+    _write_text_safe(
+        words_path,
+        json.dumps(all_words, indent=2) + "\n",
+        overwrite=overwrite,
+        exists_error_message=f"Refusing to overwrite existing transcript artifact without --overwrite: {words_path}",
+    )
     paths["words"] = words_path
 
     return paths
@@ -181,4 +224,11 @@ def write_transcript_index(
         "",
     ])
     output_file.parent.mkdir(parents=True, exist_ok=True)
-    output_file.write_text("\n".join(lines), encoding="utf-8")
+    _write_text_safe(
+        output_file,
+        "\n".join(lines),
+        overwrite=overwrite,
+        exists_error_message=(
+            f"Refusing to overwrite existing transcript index without --overwrite: {output_file}"
+        ),
+    )

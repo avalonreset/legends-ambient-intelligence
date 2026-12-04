@@ -11,6 +11,7 @@ from typing import Optional
 from .config import get_default_archive_root, get_default_device_label
 from .ingest.device_source import find_mounted_device
 from .ingest.sources import is_symlink_or_reparse
+from .transcribe._runtime import resolve_trusted_executable
 from .transcribe.parakeet_backend import detect_parakeet_runtimes
 from .transcribe.whisper_backend import detect_whisper_runtimes
 
@@ -59,8 +60,8 @@ class Doctor:
             results.append(CheckResult("archive_dir", "FAIL", f"Cannot write to {self.archive_root}: {e}"))
 
         # 3. Audio tools: ffmpeg and ffprobe
-        ffmpeg_bin = shutil.which("ffmpeg")
-        ffprobe_bin = shutil.which("ffprobe")
+        ffmpeg_bin = resolve_trusted_executable("ffmpeg", which_fn=shutil.which)
+        ffprobe_bin = resolve_trusted_executable("ffprobe", which_fn=shutil.which)
         if ffmpeg_bin and ffprobe_bin:
             results.append(CheckResult("audio_tools", "OK", f"Found ffmpeg and ffprobe ({ffmpeg_bin})"))
         else:

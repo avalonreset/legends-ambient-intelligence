@@ -90,7 +90,7 @@ Every confirmed `legends-ambient ingest` session creates an immutable dated pack
 
 - **Audio & cryptographic ledger:** Copied audio files alongside `manifest.json` and `SHA256SUMS.txt`.
 - **Five transcript sidecars (`transcripts/`):** `<stem>.txt` (clean prose), `<stem>.json` (full segment metadata, duration, language, and model provenance), `<stem>.srt` and `<stem>.vtt` (time-aligned captions), `<stem>.words.json` (word-level timings), and `transcripts/index.md`.
-- **Vault distillation (`lai distill`):** Keeps raw transcript sidecars untouched in the archive and exports a clean Markdown note with YAML frontmatter (`source_audio`, `duration_seconds`, `language`, `asr_model`), extracted action items, decisions, and themes.
+- **Vault distillation (`lai distill`):** Keeps raw transcript sidecars untouched in the archive and exports a clean Markdown note with YAML frontmatter (`type`, `title`, `source_audio`, `duration_seconds`, `created`, `tags`), extracted action items, decisions, themes, and a source provenance section (duration, language, and ASR model).
 
 Read the [agent recipe](docs/AGENT-RECIPE.md) and [search strategy](docs/SEARCH-STRATEGY.md) for complete CLI flags and batch safety bounds.
 

@@ -5,11 +5,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 import importlib.metadata
 import importlib.util
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import threading
-from typing import Final, Optional, Sequence
+from typing import Callable, Final, Optional, Sequence
 
 from ..ingest.sources import is_symlink_or_reparse
 
@@ -17,11 +19,118 @@ MAX_CLI_STDIO_BYTES: Final[int] = 256 * 1024
 MAX_CLI_JSON_BYTES: Final[int] = 25 * 1024 * 1024
 MIN_BINARY_MODEL_BYTES: Final[int] = 64
 
+FORBIDDEN_WINDOWS_EXEC_EXTENSIONS: Final[frozenset[str]] = frozenset(
+    {".bat", ".cmd", ".ps1", ".vbs", ".ahk", ".js", ".wsf"}
+)
+
+_REAL_SHUTIL_WHICH: Final = shutil.which
+
 _HTML_ERROR_PREFIXES: Final[tuple[bytes, ...]] = (
     b"<!doctype",
     b"<html",
     b"entry not found",
 )
+
+
+def _has_forbidden_windows_exec_ext(path_str: str) -> bool:
+    """Return True if path_str ends with a forbidden Windows script wrapper extension."""
+    cleaned = path_str.rstrip(" .")
+    return Path(cleaned).suffix.lower() in FORBIDDEN_WINDOWS_EXEC_EXTENSIONS
+
+
+def resolve_trusted_executable(
+    name: str,
+    *,
+    which_fn: Optional[Callable[[str], Optional[str]]] = None,
+) -> Optional[str]:
+    """Resolve an executable on PATH without Windows CWD hijacking or script wrappers.
+
+    When using the unmocked stdlib shutil.which, iterates explicit absolute PATH
+    entries directly, skipping empty/relative entries, symlink/junction directories,
+    and Path.cwd().resolve() on Windows, matching only .exe binaries on Windows.
+    Custom or mocked which_fn callables remain supported for unit tests while still
+    filtering forbidden Windows script wrapper extensions.
+    """
+    if (
+        not isinstance(name, str)
+        or not name
+        or "\x00" in name
+        or "\r" in name
+        or "\n" in name
+        or "/" in name
+        or "\\" in name
+        or ".." in name
+    ):
+        return None
+    if _has_forbidden_windows_exec_ext(name):
+        return None
+
+    effective_which = shutil.which if which_fn is None else which_fn
+    if effective_which is not _REAL_SHUTIL_WHICH:
+        candidate = effective_which(name)
+        if not candidate or not isinstance(candidate, str):
+            return None
+        if "\x00" in candidate or "\r" in candidate or "\n" in candidate:
+            return None
+        if _has_forbidden_windows_exec_ext(candidate):
+            return None
+        return candidate
+
+    raw_path = os.environ.get("PATH", "")
+    if not raw_path:
+        return None
+
+    is_windows = sys.platform == "win32"
+    cwd_norm: Optional[str] = None
+    if is_windows:
+        try:
+            cwd_norm = os.path.normcase(str(Path.cwd().resolve()))
+        except OSError:
+            cwd_norm = None
+
+    if is_windows:
+        if name.lower().endswith(".exe"):
+            candidates: tuple[str, ...] = (name,)
+        else:
+            candidates = (f"{name}.exe",)
+    else:
+        candidates = (name,)
+
+    for entry in raw_path.split(os.pathsep):
+        cleaned = entry.strip().strip('"').strip()
+        if not cleaned or cleaned in (".", ".."):
+            continue
+        dir_path = Path(cleaned)
+        if not dir_path.is_absolute():
+            continue
+        if is_symlink_or_reparse(dir_path):
+            continue
+        try:
+            if not dir_path.is_dir():
+                continue
+            resolved_dir = dir_path.resolve()
+        except OSError:
+            continue
+        if is_windows and cwd_norm is not None:
+            if os.path.normcase(str(resolved_dir)) == cwd_norm:
+                continue
+
+        for cand_name in candidates:
+            cand = dir_path / cand_name
+            if _has_forbidden_windows_exec_ext(str(cand)):
+                continue
+            try:
+                if not cand.is_file():
+                    continue
+                if _has_forbidden_windows_exec_ext(str(cand.resolve())):
+                    continue
+                if not os.access(cand, os.X_OK):
+                    continue
+            except OSError:
+                continue
+            return str(cand)
+
+    return None
 
 
 @dataclass(frozen=True)
@@ -79,10 +188,11 @@ def validate_model_file(
     path: Path,
     *,
     min_bytes: int = MIN_BINARY_MODEL_BYTES,
+    max_bytes: Optional[int] = None,
     label: str = "model file",
     root_dir: Optional[Path] = None,
 ) -> Path:
-    """Validate a local model file: refuse symlinks, escapes, tiny stubs, and HTML error pages."""
+    """Validate a local model file: refuse symlinks, escapes, tiny/oversized stubs, and HTML error pages."""
     if is_symlink_or_reparse(path):
         raise ValueError(f"Refusing symlinked {label}: {path}")
     if not path.is_file():
@@ -98,6 +208,10 @@ def validate_model_file(
     if size < min_bytes:
         raise ValueError(
             f"Invalid {label} (size {size} bytes < minimum {min_bytes} bytes): {resolved.name}"
+        )
+    if max_bytes is not None and size > max_bytes:
+        raise ValueError(
+            f"Invalid {label} (size {size} bytes > maximum {max_bytes} bytes): {resolved.name}"
         )
     with resolved.open("rb") as handle:
         prefix = handle.read(64).lstrip().lower()
@@ -151,8 +265,14 @@ def run_bounded_subprocess(
     for idx, token in enumerate(cmd):
         argv.append(validate_safe_arg(token, f"argv[{idx}]", allow_leading_dash=True))
 
+    if sys.platform == "win32" and _has_forbidden_windows_exec_ext(argv[0]):
+        raise ValueError(
+            f"Refusing to execute Windows script wrapper via subprocess: {argv[0]!r}"
+        )
+
     proc = subprocess.Popen(
         argv,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         shell=False,

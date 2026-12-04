@@ -341,6 +341,42 @@ class TestDoctor(unittest.TestCase):
             self.assertEqual(fused_res["parakeet_sherpa_onnx"].status, "WARN")
             self.assertIn("fused HyperYap", fused_res["parakeet_sherpa_onnx"].detail)
 
+    def test_doctor_allow_custom_model_discovers_custom_whisper_bin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            custom_ggml = tmp_path / "custom_ggml"
+            custom_ggml.mkdir()
+            (custom_ggml / "my-custom.bin").write_bytes(b"GGML_CUSTOM_" + (b"\x09" * 128))
+
+            with mock.patch.dict(
+                sys.modules,
+                {"faster_whisper": None, "nemo": None, "torch": None, "sherpa_onnx": None},
+            ), mock.patch(
+                "legends_ambient.transcribe.whisper_backend.shutil.which",
+                side_effect=lambda name: "/usr/bin/whisper-cli" if name == "whisper-cli" else None,
+            ):
+                without_flag = {
+                    r.name: r
+                    for r in Doctor(
+                        archive_root=tmp_path / "archive",
+                        model_dir=custom_ggml,
+                        allow_custom_model=False,
+                    ).run_all()
+                }
+                with_flag = {
+                    r.name: r
+                    for r in Doctor(
+                        archive_root=tmp_path / "archive",
+                        model_dir=custom_ggml,
+                        allow_custom_model=True,
+                    ).run_all()
+                }
+
+            self.assertEqual(without_flag["whisper_cli"].status, "WARN")
+            self.assertEqual(with_flag["whisper_cli"].status, "OK")
+            self.assertIn("my-custom.bin", with_flag["whisper_cli"].detail)
+            self.assertEqual(with_flag["whisper_asr"].status, "OK")
+
 
 if __name__ == "__main__":
     unittest.main()
