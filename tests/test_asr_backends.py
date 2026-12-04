@@ -10,6 +10,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import types
 import unittest
@@ -253,8 +254,11 @@ class TestBoundedSubprocess(unittest.TestCase):
         quoted_brackets = '{"text": "' + "[" * 200 + '\\"\\\\' + "{" * 200 + '"}'
         check_json_depth(quoted_brackets)
 
-        # Unterminated escaped-quote payload scans in linear time without backtracking
-        check_json_depth('"' + '\\"' * 50000)
+        # Unterminated escaped-quote payload scans in linear O(N) time (< 1.0s)
+        t0 = time.monotonic()
+        check_json_depth('{"x": "' + (r'\"' * 50_000))
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 1.0)
 
 
 class TestWhisperCliBackend(unittest.TestCase):
