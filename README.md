@@ -6,7 +6,7 @@
 [![asr](https://img.shields.io/badge/asr-faster--whisper%20%2B%20parakeet-000000?style=flat-square&labelColor=000000&color=ff0000)](pyproject.toml)
 [![license](https://img.shields.io/github/license/avalonreset/legends-ambient-intelligence?label=license&style=flat-square&labelColor=000000&color=666666)](LICENSE)
 
-**Offline voice-memo and field-recording transcription CLI (`legends-ambient` and `lai`) for coding agents: archive USB voice recorders and local audio folders with non-destructive SHA-256 deduplication, run 100% offline `faster-whisper` or NVIDIA Parakeet ASR, stitch 15-minute recorder rollovers, and distill timestamped Markdown notes and action items into your `legends-empire` Markdown vault.**
+**Offline voice-memo and field-recording transcription CLI (`legends-ambient` and `lai`) for coding agents: archive USB voice recorders and local audio folders with non-destructive SHA-256 deduplication, run 100% offline `faster-whisper`, `whisper-cli` (`whisper.cpp`), NVIDIA NeMo Parakeet, or CPU ONNX Parakeet (`sherpa-onnx`) ASR, stitch 15-minute recorder rollovers, and distill timestamped Markdown notes and action items into your `legends-empire` Markdown vault.**
 
 ![Agent Handoff](assets/cards/r1/slot-1-agent-handoff.svg)
 
@@ -24,7 +24,7 @@ Most voice memo and meeting transcription tools force operators into brittle com
 2. **Duplicate imports or destructive USB dictaphone syncs:** Plugging in a portable USB voice recorder (such as a KT5000 dictaphone) or pointing a script at a local folder either re-imports the same audio files every week or deletes original recordings off the device before verifying that every byte landed safely on disk.
 3. **15-minute hardware recorder split boundaries:** Hardware voice recorders routinely split continuous monologues into fixed 15-minute WAV or MP3 files. Naive transcription pipelines treat each file in isolation, slicing spoken prompts and decisions in half right at the rollover boundary.
 
-`legends-ambient-intelligence` (`legends-ambient` / `lai`) solves the passive offline audio pipeline. While [`legends-hyperyap`](https://github.com/avalonreset/legends-hyperyap) handles live push-to-talk dictation into your active cursor, `legends-ambient-intelligence` ingests saved recordings from USB dictaphones or local folders, deduplicates globally by SHA-256 across all historical archive manifests, runs local `faster-whisper` or NVIDIA NeMo Parakeet ASR 100% offline, recovers thoughts split across 15-minute file boundaries, and distills structured Markdown notes with interactive action-item checkboxes for your [`legends-empire`](https://github.com/avalonreset/legends-empire) Markdown vault.
+`legends-ambient-intelligence` (`legends-ambient` / `lai`) solves the passive offline audio pipeline. While [`legends-hyperyap`](https://github.com/avalonreset/legends-hyperyap) handles live push-to-talk dictation into your active cursor, `legends-ambient-intelligence` ingests saved recordings from USB dictaphones or local folders, deduplicates globally by SHA-256 across all historical archive manifests, runs local `faster-whisper`, `whisper-cli` (`whisper.cpp`), NVIDIA NeMo Parakeet (CUDA), or CPU ONNX Parakeet (`sherpa-onnx`) ASR 100% offline with shared Parakeet model allowlist parity alongside `legends-hyperyap`, recovers thoughts split across 15-minute file boundaries, and distills structured Markdown notes with interactive action-item checkboxes for your [`legends-empire`](https://github.com/avalonreset/legends-empire) Markdown vault.
 
 ## Ask in plain english
 
@@ -48,9 +48,9 @@ Every `lai ingest` call treats your source media as read-only evidence:
 
 | Surface | `lai` Subcommand | What It Does |
 | :--- | :--- | :--- |
-| **Readiness & Archive Status** | `doctor`, `status` | Offline diagnostic check (`doctor --offline --json`) across Python 3.11+, archive storage, `ffmpeg`/`ffprobe`, local ASR backends, and USB hardware, plus archive hash inventory (`status`). |
+| **Readiness & Archive Status** | `doctor`, `status` | Offline diagnostic check (`doctor --offline --json`) across Python 3.11+, archive storage, `ffmpeg`/`ffprobe`, all pluggable ASR runtimes (`faster_whisper`, `whisper_cli`, `parakeet_nemo_cuda`, `parakeet_sherpa_onnx`), and USB hardware, plus archive hash inventory (`status`). |
 | **Deduplicated Audio Intake** | `ingest` | Dry-run preview (`--what-if`) and non-destructive batch archiving from local folders (`--source`) or USB recorders (`--device --eject`) with SHA-256 manifest verification. |
-| **Offline Whisper & Parakeet ASR** | `transcribe` | Local transcription (`--backend whisper` via `faster-whisper` or Whisper CLI, `--backend parakeet` via NVIDIA NeMo, or `--backend mock`) emitting 5 deterministic sidecars (`.txt`, `.json`, `.srt`, `.vtt`, `.words.json`) plus `transcripts/index.md`. |
+| **Offline Whisper & Parakeet ASR** | `transcribe` | Local transcription (`--backend whisper` via `faster-whisper`, modern `whisper-cli` from `whisper.cpp`, or legacy Whisper CLI; `--backend whisper-cli`; `--backend parakeet` via NVIDIA NeMo CUDA with automatic CPU ONNX fallback via `sherpa-onnx`; `--backend parakeet-onnx`; or `--backend mock`) emitting 5 deterministic sidecars (`.txt`, `.json`, `.srt`, `.vtt`, `.words.json`) plus `transcripts/index.md`. |
 | **15-Minute Rollover Stitching** | `recover` | Inspects consecutive recordings for boundary timestamp gaps (`<= 2.0s`) and opening continuation cues (`and`, `but`, `because`, `then`, `so`, `or`) to stitch split thoughts across 15-minute recorder rollovers. |
 | **Vault Digest & Action Extraction** | `distill` | Extracts spoken action items (`- [ ]`), key decisions, and recurring themes into YAML-frontmatter Markdown notes ready for your [`legends-empire`](https://github.com/avalonreset/legends-empire) Markdown vault (`--vault`). |
 
@@ -86,7 +86,7 @@ legends-ambient distill path/to/transcript.json --vault ~/Documents/EmpireVault/
 <details>
 <summary><strong>Archive package layout, 5-format sidecars, and rollover recovery (<code>lai</code>)</strong></summary>
 
-Every confirmed `legends-ambient ingest` session creates an immutable dated package under `~/.legends-ambient/archive/YYYY/MM/DD/<slug>/` (or the directory passed via `--archive-root` / `LEGENDS_AMBIENT_ARCHIVE_ROOT`):
+Every confirmed `legends-ambient ingest` session creates an immutable dated package under `~/.legends-ambient/archive/YYYY/MM/DD/<slug>/` (or the directory passed via `--archive-root` / `LEGENDS_AMBIENT_ARCHIVE`):
 
 - **Audio & cryptographic ledger:** Copied audio files alongside `manifest.json` and `SHA256SUMS.txt`.
 - **Five transcript sidecars (`transcripts/`):** `<stem>.txt` (clean prose), `<stem>.json` (full segment metadata, duration, language, and model provenance), `<stem>.srt` and `<stem>.vtt` (time-aligned captions), `<stem>.words.json` (word-level timings), and `transcripts/index.md`.
@@ -107,12 +107,14 @@ Run `cto-legends handoff legends-ambient-intelligence` and read the returned ins
 
 ```sh
 python -m pip install .
-# Optional: install with local faster-whisper support
+# Optional: install with major-version-bounded local faster-whisper support
 python -m pip install ".[whisper]"
+# Optional: install with CPU ONNX Parakeet support via sherpa-onnx (no CUDA required)
+python -m pip install ".[parakeet-onnx]"
 legends-ambient doctor --offline
 ```
 
-Ensure `ffmpeg` and `ffprobe` are available on your system `PATH` for audio probing and format normalization.
+Core installation requires zero third-party runtime dependencies (`dependencies = []`). Modern `whisper-cli` (`whisper.cpp`) binaries on `PATH` and local GGML/ONNX model directories (`--model-dir`) are auto-detected alongside `faster-whisper` and NVIDIA NeMo. Ensure `ffmpeg` and `ffprobe` are available on your system `PATH` for audio probing and non-WAV normalization.
 
 </details>
 
@@ -139,7 +141,7 @@ python scripts/render_cards.py
 python scripts/check_release.py
 ```
 
-All ingestion, transcription, and distillation paths refuse symlinks and NTFS reparse points fail-closed, validate model identifiers against a vetted allowlist unless `--allow-custom-model` is passed, and never delete or modify source files on USB recorders or local directories.
+All ingestion, transcription, and distillation paths refuse symlinks and NTFS reparse points fail-closed, validate Whisper and Parakeet model identifiers (aligned with `legends-hyperyap` for Parakeet TDT ONNX INT8 variants) against a vetted allowlist unless `--allow-custom-model` is passed, enforce bounded non-shell CLI execution (`shell=False`), and never delete or modify source files on USB recorders or local directories.
 
 </details>
 

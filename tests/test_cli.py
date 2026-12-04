@@ -301,8 +301,110 @@ class TestCliDoctorStatus(unittest.TestCase):
             self.assertEqual(code, 0)
             payload = json.loads(out)
             names = [r["name"] for r in payload]
-            for expected in ("python", "archive_dir", "audio_tools", "whisper_asr", "parakeet_asr", "hardware_device"):
+            for expected in (
+                "python",
+                "archive_dir",
+                "audio_tools",
+                "faster_whisper",
+                "whisper_cli",
+                "whisper_asr",
+                "parakeet_nemo_cuda",
+                "parakeet_sherpa_onnx",
+                "parakeet_asr",
+                "hardware_device",
+            ):
                 self.assertIn(expected, names)
+
+    def test_transcribe_cli_accepts_whisper_cli_and_parakeet_onnx_flags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "solo.wav"
+            target.write_bytes(b"RIFF")
+            with mock.patch(
+                "legends_ambient.cli.WhisperTranscriber.is_available", return_value=False
+            ):
+                code, _, err = _run([
+                    "--archive-root", tmp, "transcribe", str(target),
+                    "--backend", "whisper-cli", "--model", "base", "--model-dir", tmp,
+                ])
+            self.assertEqual(code, 1)
+            self.assertIn("whisper-cli", err)
+
+            with mock.patch(
+                "legends_ambient.cli.ParakeetTranscriber.is_available", return_value=False
+            ):
+                code, _, err = _run([
+                    "--archive-root", tmp, "transcribe", str(target),
+                    "--backend", "parakeet-onnx", "--model", "parakeet-tdt-0.6b-v3-int8",
+                    "--model-dir", tmp,
+                ])
+            self.assertEqual(code, 1)
+            self.assertIn("sherpa-onnx", err)
+
+    def test_transcribe_cli_end_to_end_parakeet_onnx_writes_sidecars(self):
+        import struct
+        import sys
+        import types
+        import wave
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            wav_path = tmp_path / "memo.wav"
+            with wave.open(str(wav_path), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(16000)
+                wf.writeframes(struct.pack("<1600h", *([0] * 1600)))
+
+            models_root = tmp_path / "models"
+            onnx_dir = models_root / "parakeet-tdt-0.6b-v3-int8"
+            onnx_dir.mkdir(parents=True)
+            for fname in ("encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx"):
+                (onnx_dir / fname).write_bytes(b"ONNX" + (b"\x05" * 128))
+            (onnx_dir / "tokens.txt").write_text("<blk> 0\n\u2581ship 1\n", encoding="utf-8")
+
+            class FakeStream:
+                def __init__(self) -> None:
+                    self.result = types.SimpleNamespace(
+                        text="CPU ONNX CLI sidecar check",
+                        tokens=["\u2581CPU", "\u2581ONNX"],
+                        timestamps=[0.0, 0.04],
+                        durations=[0.03, 0.04],
+                    )
+
+                def accept_waveform(self, sample_rate: int, samples: list[float]) -> None:
+                    return None
+
+            class FakeRecognizer:
+                def create_stream(self):
+                    return FakeStream()
+
+                def decode_stream(self, stream):
+                    return None
+
+            fake_sherpa = types.ModuleType("sherpa_onnx")
+            fake_sherpa.OfflineRecognizer = types.SimpleNamespace(
+                from_transducer=staticmethod(lambda **kwargs: FakeRecognizer())
+            )
+
+            with mock.patch.dict(sys.modules, {"sherpa_onnx": fake_sherpa}):
+                code, out, err = _run([
+                    "--archive-root", str(tmp_path / "archive"),
+                    "transcribe", str(wav_path),
+                    "--backend", "parakeet-onnx",
+                    "--model", "parakeet-tdt-0.6b-v3-int8",
+                    "--model-dir", str(models_root),
+                    "--offline",
+                ])
+
+            self.assertEqual(code, 0, err)
+            self.assertIn("Done.", out)
+            transcripts = tmp_path / "transcripts"
+            for name in ("memo.txt", "memo.json", "memo.srt", "memo.vtt", "memo.words.json", "index.md"):
+                self.assertTrue((transcripts / name).is_file(), name)
+            self.assertEqual(
+                (transcripts / "memo.txt").read_text(encoding="utf-8").strip(),
+                "CPU ONNX CLI sidecar check",
+            )
 
     def test_status_runs_offline(self):
         with tempfile.TemporaryDirectory() as tmp:

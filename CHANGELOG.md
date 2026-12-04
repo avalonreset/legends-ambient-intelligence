@@ -4,6 +4,19 @@ All notable changes to `legends-ambient-intelligence` will be documented in this
 
 The format is based on Keep a Changelog, and this project adheres to Semantic Versioning.
 
+## [0.2.0] - 2026-12-03
+
+### Added
+- Added modern `whisper-cli` (`ggml-org/whisper.cpp v1.9.6`) detection and safe non-shell invocation (`--backend whisper-cli` and automatic fallback under `--backend whisper`) with strict argument validation, allowlisted GGML model resolution (`--model-dir`, `LEGENDS_AMBIENT_WHISPER_MODEL_DIR`, `LEGENDS_AMBIENT_WHISPER_CLI_MODEL`), and bounded stdout/stderr/JSON capture.
+- Added optional CPU/ONNX Parakeet backend via `sherpa-onnx` (`[parakeet-onnx]` extra pinned to `sherpa-onnx>=2.0.0,<3`) with automatic fallback from NVIDIA NeMo CUDA on CPU-only machines and explicit `--backend parakeet-onnx` / `SherpaOnnxParakeetTranscriber` support.
+- Added shared Parakeet ASR allowlist parity with `legends-hyperyap` (`nvidia/parakeet-tdt-0.6b-v3`, `nvidia/parakeet-tdt-0.6b-v2`, `parakeet-tdt-0.6b-v2-smcleod-int8`, `parakeet-tdt-0.6b-v3-int8`, `parakeet-unified-en-0.6b-smoothquant-pilot-int8`, and `sherpa-onnx-nemo-parakeet-tdt-0.6b-v2/v3-int8`) with fail-closed symlink, reparse-point, stub, and HTML error-page refusal.
+- Upgraded `legends-ambient doctor` to report honest readiness across all four pluggable ASR runtimes (`faster_whisper`, `whisper_cli`, `parakeet_nemo_cuda`, `parakeet_sherpa_onnx`) alongside summary checks (`whisper_asr`, `parakeet_asr`) and optional `--model-dir` verification.
+
+### Changed
+- Bounded the optional `[whisper]` extra in `pyproject.toml` to `faster-whisper>=1.0.0,<2` to prevent silent major-version breakage across upstream `ctranslate2` releases while preserving zero mandatory core runtime dependencies (`dependencies = []`).
+- Enforced LF normalization via `* text=auto eol=lf` in `.gitattributes`.
+- Updated `docs/AGENT-RECIPE.md`, `README.md`, `THIRD_PARTY_NOTICES.md`, `AGENTS.md`, and `CITATION.cff` with multi-backend ASR setup, `whisper-cli`, CPU ONNX Parakeet, and `legends-hyperyap` ASR parity documentation.
+
 ## [0.1.7] - 2026-12-02
 
 - Ship canonical `cto-legends.com` homepage/documentation URLs, sync vendored `cto-legends` router skill pin (`ff90a8bd2348`), and standardize release artifact checksums.

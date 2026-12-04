@@ -51,6 +51,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc = subparsers.add_parser("doctor", help="Check system readiness and dependencies offline.")
     p_doc.add_argument("--device-label", default=get_default_device_label())
     p_doc.add_argument("--offline", action="store_true", help="Run offline readiness checks.")
+    p_doc.add_argument(
+        "--model-dir",
+        type=Path,
+        default=None,
+        help="Optional local ASR model directory (whisper-cli GGML or Parakeet ONNX) to verify.",
+    )
     doc_fmt = p_doc.add_mutually_exclusive_group()
     doc_fmt.add_argument("--json", action="store_true", help="Output results in JSON format.")
     doc_fmt.add_argument("--text", action="store_true", help="Output results in human-readable text format.")
@@ -84,8 +90,18 @@ def build_parser() -> argparse.ArgumentParser:
     # transcribe
     p_trans = subparsers.add_parser("transcribe", help="Transcribe an ingested package or audio file.")
     p_trans.add_argument("target", type=Path, help="Directory containing raw audio or single audio file.")
-    p_trans.add_argument("--backend", choices=["whisper", "parakeet", "mock"], default="whisper")
+    p_trans.add_argument(
+        "--backend",
+        choices=["whisper", "whisper-cli", "parakeet", "parakeet-onnx", "mock"],
+        default="whisper",
+    )
     p_trans.add_argument("--model", default=get_default_model_name(), help="Model name or size.")
+    p_trans.add_argument(
+        "--model-dir",
+        type=Path,
+        default=None,
+        help="Local model directory for whisper-cli GGML (.bin) or sherpa-onnx Parakeet ONNX weights.",
+    )
     p_trans.add_argument(
         "--offline",
         action="store_true",
@@ -136,6 +152,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         archive_root=args.archive_root,
         device_label=args.device_label,
         offline=args.offline,
+        model_dir=args.model_dir,
     )
     results = doc.run_all()
     if args.json:
@@ -144,7 +161,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         print("Legends Ambient Intelligence: Doctor")
         print("-------------------------------------")
         for r in results:
-            print(f"[{r.status:4s}] {r.name:18s} {r.detail}")
+            print(f"[{r.status:4s}] {r.name:22s} {r.detail}")
     failures = sum(1 for r in results if r.status == "FAIL")
     return 1 if failures > 0 else 0
 
@@ -244,12 +261,30 @@ def cmd_transcribe(args: argparse.Namespace) -> int:
                 model_name=args.model,
                 offline=args.offline,
                 allow_custom_model=args.allow_custom_model,
+                onnx_model_dir=args.model_dir,
+            )
+        elif args.backend == "parakeet-onnx":
+            transcriber = ParakeetTranscriber(
+                model_name=args.model,
+                offline=args.offline,
+                allow_custom_model=args.allow_custom_model,
+                runtime="sherpa_onnx",
+                onnx_model_dir=args.model_dir,
+            )
+        elif args.backend == "whisper-cli":
+            transcriber = WhisperTranscriber(
+                model_name=args.model,
+                offline=args.offline,
+                allow_custom_model=args.allow_custom_model,
+                runtime="whisper_cli",
+                model_dir=args.model_dir,
             )
         else:
             transcriber = WhisperTranscriber(
                 model_name=args.model,
                 offline=args.offline,
                 allow_custom_model=args.allow_custom_model,
+                model_dir=args.model_dir,
             )
     except ValueError as e:
         print(f"Error: {e}", file=sys.stderr)
@@ -259,9 +294,28 @@ def cmd_transcribe(args: argparse.Namespace) -> int:
     if callable(availability) and not availability():
         print(f"Error: Backend '{args.backend}' is not available in this environment.", file=sys.stderr)
         if args.backend == "whisper":
-            print("Install faster-whisper or the whisper CLI to enable it.", file=sys.stderr)
+            print(
+                'Install faster-whisper (pip install ".[whisper]"), whisper-cli (whisper.cpp), '
+                "or legacy whisper CLI to enable it.",
+                file=sys.stderr,
+            )
+        elif args.backend == "whisper-cli":
+            print(
+                "Install whisper-cli (whisper.cpp) on PATH and provide a local ggml-*.bin model via --model-dir.",
+                file=sys.stderr,
+            )
         elif args.backend == "parakeet":
-            print("Parakeet requires NVIDIA NeMo and a CUDA-capable GPU.", file=sys.stderr)
+            print(
+                "Parakeet requires NVIDIA NeMo + CUDA GPU, or CPU ONNX sherpa-onnx "
+                '(pip install ".[parakeet-onnx]") with local ONNX model files.',
+                file=sys.stderr,
+            )
+        elif args.backend == "parakeet-onnx":
+            print(
+                'Parakeet ONNX requires sherpa-onnx (pip install ".[parakeet-onnx]") '
+                "and a validated local ONNX model directory (--model-dir or LEGENDS_AMBIENT_PARAKEET_ONNX_DIR).",
+                file=sys.stderr,
+            )
         return 1
 
     files_to_transcribe: list[Path] = []
