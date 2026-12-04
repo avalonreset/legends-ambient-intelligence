@@ -37,11 +37,14 @@ ALLOWED_NEMO_PARAKEET_MODELS: Final[frozenset[str]] = frozenset(
     }
 )
 
-# Shared ONNX INT8 model IDs aligned with legends-hyperyap and k2-fsa/sherpa-onnx.
+# Shared ONNX model IDs aligned with legends-hyperyap, k2-fsa/sherpa-onnx,
+# and canonical split ONNX cache basenames.
 ALLOWED_ONNX_PARAKEET_MODELS: Final[frozenset[str]] = frozenset(
     {
+        "parakeet-tdt-0.6b-v2",
         "parakeet-tdt-0.6b-v2-smcleod-int8",
         "parakeet-tdt-0.6b-v2-int8",
+        "parakeet-tdt-0.6b-v3",
         "parakeet-tdt-0.6b-v3-int8",
         "parakeet-unified-en-0.6b-smoothquant-pilot-int8",
         "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8",
@@ -50,8 +53,10 @@ ALLOWED_ONNX_PARAKEET_MODELS: Final[frozenset[str]] = frozenset(
 )
 
 HYPERYAP_PARAKEET_PARITY_MAP: Final[dict[str, str]] = {
+    "parakeet-tdt-0.6b-v2": "nvidia/parakeet-tdt-0.6b-v2",
     "parakeet-tdt-0.6b-v2-smcleod-int8": "nvidia/parakeet-tdt-0.6b-v2",
     "parakeet-tdt-0.6b-v2-int8": "nvidia/parakeet-tdt-0.6b-v2",
+    "parakeet-tdt-0.6b-v3": "nvidia/parakeet-tdt-0.6b-v3",
     "parakeet-tdt-0.6b-v3-int8": "nvidia/parakeet-tdt-0.6b-v3",
     "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8": "nvidia/parakeet-tdt-0.6b-v2",
     "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8": "nvidia/parakeet-tdt-0.6b-v3",
@@ -71,10 +76,12 @@ _NEMO_TO_ONNX_CANDIDATES: Final[dict[str, tuple[str, ...]]] = {
     "nvidia/parakeet-tdt-0.6b-v3": (
         "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8",
         "parakeet-tdt-0.6b-v3-int8",
+        "parakeet-tdt-0.6b-v3",
     ),
     "nvidia/parakeet-tdt-0.6b-v2": (
         "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8",
         "parakeet-tdt-0.6b-v2-int8",
+        "parakeet-tdt-0.6b-v2",
         "parakeet-tdt-0.6b-v2-smcleod-int8",
     ),
 }
@@ -258,8 +265,10 @@ def resolve_sherpa_parakeet_model_dir(
         candidate_ids: tuple[str, ...] = (
             "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8",
             "parakeet-tdt-0.6b-v3-int8",
+            "parakeet-tdt-0.6b-v3",
             "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8",
             "parakeet-tdt-0.6b-v2-int8",
+            "parakeet-tdt-0.6b-v2",
             "parakeet-tdt-0.6b-v2-smcleod-int8",
             "parakeet-unified-en-0.6b-smoothquant-pilot-int8",
         )
@@ -575,7 +584,7 @@ class ParakeetTranscriber(Transcriber):
             raise ValueError(f"Refusing symlinked Parakeet ONNX model directory: {onnx_model_dir}")
 
         normalized = (
-            ("parakeet-tdt-0.6b-v3-int8" if runtime == "sherpa_onnx" else "nvidia/parakeet-tdt-0.6b-v3")
+            "nvidia/parakeet-tdt-0.6b-v3"
             if model_name == "base"
             else model_name
         )
@@ -600,6 +609,12 @@ class ParakeetTranscriber(Transcriber):
         self.timeout = timeout
         self._sherpa_recognizer = None
         self._sherpa_model_files: Optional[SherpaOnnxModelFiles] = None
+        self._last_availability_error: Optional[str] = None
+
+    @property
+    def availability_error(self) -> Optional[str]:
+        """Return the last local ONNX model validation error captured during availability probing."""
+        return self._last_availability_error
 
     def is_nemo_cuda_available(self) -> bool:
         """Check if NVIDIA NeMo with CUDA is available."""
@@ -615,6 +630,7 @@ class ParakeetTranscriber(Transcriber):
 
     def is_sherpa_onnx_available(self) -> bool:
         """Check if sherpa-onnx is installed and a valid local ONNX Parakeet model directory resolves."""
+        self._last_availability_error = None
         if not module_available("sherpa_onnx"):
             return False
         try:
@@ -624,7 +640,8 @@ class ParakeetTranscriber(Transcriber):
                 allow_custom_model=self.allow_custom_model,
             )
             return model_files is not None
-        except (ValueError, FileNotFoundError, OSError):
+        except (ValueError, FileNotFoundError, OSError) as exc:
+            self._last_availability_error = str(exc)
             return False
 
     def is_available(self) -> bool:

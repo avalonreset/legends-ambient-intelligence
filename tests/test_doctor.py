@@ -179,6 +179,168 @@ class TestDoctor(unittest.TestCase):
             self.assertEqual(results["parakeet_asr"].status, "OK")
             self.assertIn("parakeet_nemo_cuda", results["parakeet_asr"].detail)
 
+    def test_doctor_surfaces_whisper_cli_model_and_errors_without_binary_on_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            # 1. Valid ggml-base.bin surfaced in INFO detail even without whisper-cli on PATH
+            base_dir = tmp_path / "whisper_base"
+            base_dir.mkdir()
+            (base_dir / "ggml-base.bin").write_bytes(b"GGML" + (b"\x01" * 128))
+
+            with mock.patch.dict(
+                sys.modules,
+                {"faster_whisper": None, "nemo": None, "torch": None, "sherpa_onnx": None},
+            ), mock.patch(
+                "legends_ambient.transcribe.whisper_backend.shutil.which", return_value=None
+            ):
+                found = {
+                    r.name: r
+                    for r in Doctor(archive_root=tmp_path / "archive", model_dir=base_dir).run_all()
+                }
+            self.assertEqual(found["whisper_cli"].status, "INFO")
+            self.assertIn("ggml-base.bin", found["whisper_cli"].detail)
+
+            # 2. Other allowlisted GGML files (e.g. ggml-tiny.bin) are also discovered in INFO detail
+            tiny_dir = tmp_path / "whisper_tiny"
+            tiny_dir.mkdir()
+            (tiny_dir / "ggml-tiny.bin").write_bytes(b"GGML" + (b"\x02" * 128))
+            with mock.patch.dict(
+                sys.modules,
+                {"faster_whisper": None, "nemo": None, "torch": None, "sherpa_onnx": None},
+            ), mock.patch(
+                "legends_ambient.transcribe.whisper_backend.shutil.which", return_value=None
+            ):
+                found_tiny = {
+                    r.name: r
+                    for r in Doctor(archive_root=tmp_path / "archive", model_dir=tiny_dir).run_all()
+                }
+            self.assertEqual(found_tiny["whisper_cli"].status, "INFO")
+            self.assertIn("ggml-tiny.bin", found_tiny["whisper_cli"].detail)
+
+            # 3. HTML stub disguised as ggml-base.bin surfaces as WARN even without whisper-cli
+            html_dir = tmp_path / "whisper_html"
+            html_dir.mkdir()
+            (html_dir / "ggml-base.bin").write_bytes(
+                b"<!DOCTYPE html><html><body>502 Bad Gateway</body></html>" + (b" " * 64)
+            )
+            with mock.patch.dict(
+                sys.modules,
+                {"faster_whisper": None, "nemo": None, "torch": None, "sherpa_onnx": None},
+            ), mock.patch(
+                "legends_ambient.transcribe.whisper_backend.shutil.which", return_value=None
+            ):
+                bad_html = {
+                    r.name: r
+                    for r in Doctor(archive_root=tmp_path / "archive", model_dir=html_dir).run_all()
+                }
+            self.assertEqual(bad_html["whisper_cli"].status, "WARN")
+            self.assertIn("HTML", bad_html["whisper_cli"].detail)
+            self.assertEqual(bad_html["whisper_asr"].status, "WARN")
+
+            # 4. Symlink/junction model_dir surfaces as WARN on both whisper_cli and parakeet_sherpa_onnx
+            junc_dir = tmp_path / "junction_models"
+            junc_dir.mkdir()
+            with mock.patch.dict(
+                sys.modules,
+                {"faster_whisper": None, "nemo": None, "torch": None, "sherpa_onnx": None},
+            ), mock.patch(
+                "legends_ambient.transcribe.whisper_backend.shutil.which", return_value=None
+            ), mock.patch(
+                "legends_ambient.transcribe.whisper_backend.is_symlink_or_reparse",
+                side_effect=lambda p: Path(p) == junc_dir,
+            ), mock.patch(
+                "legends_ambient.transcribe.parakeet_backend.is_symlink_or_reparse",
+                side_effect=lambda p: Path(p) == junc_dir,
+            ):
+                bad_junc = {
+                    r.name: r
+                    for r in Doctor(archive_root=tmp_path / "archive", model_dir=junc_dir).run_all()
+                }
+            self.assertEqual(bad_junc["whisper_cli"].status, "WARN")
+            self.assertIn("symlinked", bad_junc["whisper_cli"].detail.lower())
+            self.assertEqual(bad_junc["whisper_asr"].status, "WARN")
+            self.assertEqual(bad_junc["parakeet_sherpa_onnx"].status, "WARN")
+
+    def test_doctor_canonical_parakeet_basenames_and_allow_custom_model(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_sherpa = types.ModuleType("sherpa_onnx")
+
+            # Canonical split ONNX cache basenames (parakeet-tdt-0.6b-v3 and -v2) pass without custom flag
+            for canonical_name in ("parakeet-tdt-0.6b-v3", "parakeet-tdt-0.6b-v2"):
+                cdir = tmp_path / canonical_name
+                cdir.mkdir()
+                for fname in ("encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx"):
+                    (cdir / fname).write_bytes(b"ONNX" + (b"\x07" * 128))
+                (cdir / "tokens.txt").write_text("<blk> 0\nhello 1\n", encoding="utf-8")
+
+                with mock.patch.dict(
+                    sys.modules,
+                    {"faster_whisper": None, "nemo": None, "torch": None, "sherpa_onnx": fake_sherpa},
+                ), mock.patch(
+                    "legends_ambient.transcribe.whisper_backend.shutil.which", return_value=None
+                ):
+                    res = {
+                        r.name: r
+                        for r in Doctor(archive_root=tmp_path / "archive", model_dir=cdir).run_all()
+                    }
+                self.assertEqual(res["parakeet_sherpa_onnx"].status, "OK")
+                self.assertIn(canonical_name, res["parakeet_sherpa_onnx"].detail)
+
+            # Arbitrary custom directory name stays WARN unless allow_custom_model=True
+            custom_dir = tmp_path / "my-custom-parakeet"
+            custom_dir.mkdir()
+            for fname in ("encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx"):
+                (custom_dir / fname).write_bytes(b"ONNX" + (b"\x07" * 128))
+            (custom_dir / "tokens.txt").write_text("<blk> 0\nhello 1\n", encoding="utf-8")
+
+            with mock.patch.dict(
+                sys.modules,
+                {"faster_whisper": None, "nemo": None, "torch": None, "sherpa_onnx": fake_sherpa},
+            ), mock.patch(
+                "legends_ambient.transcribe.whisper_backend.shutil.which", return_value=None
+            ):
+                blocked = {
+                    r.name: r
+                    for r in Doctor(archive_root=tmp_path / "archive", model_dir=custom_dir).run_all()
+                }
+                allowed = {
+                    r.name: r
+                    for r in Doctor(
+                        archive_root=tmp_path / "archive",
+                        model_dir=custom_dir,
+                        allow_custom_model=True,
+                    ).run_all()
+                }
+            self.assertEqual(blocked["parakeet_sherpa_onnx"].status, "WARN")
+            self.assertIn("Untrusted", blocked["parakeet_sherpa_onnx"].detail)
+            self.assertEqual(allowed["parakeet_sherpa_onnx"].status, "OK")
+            self.assertIn("my-custom-parakeet", allowed["parakeet_sherpa_onnx"].detail)
+
+            # Fused HyperYap layout stays WARN even with allow_custom_model=True
+            fused_dir = tmp_path / "my-fused-hyperyap"
+            fused_dir.mkdir()
+            (fused_dir / "encoder-model.int8.onnx").write_bytes(b"ONNX" * 32)
+            (fused_dir / "decoder_joint-model.int8.onnx").write_bytes(b"ONNX" * 32)
+            (fused_dir / "vocab.txt").write_text("<blk> 0\n", encoding="utf-8")
+            with mock.patch.dict(
+                sys.modules,
+                {"faster_whisper": None, "nemo": None, "torch": None, "sherpa_onnx": fake_sherpa},
+            ), mock.patch(
+                "legends_ambient.transcribe.whisper_backend.shutil.which", return_value=None
+            ):
+                fused_res = {
+                    r.name: r
+                    for r in Doctor(
+                        archive_root=tmp_path / "archive",
+                        model_dir=fused_dir,
+                        allow_custom_model=True,
+                    ).run_all()
+                }
+            self.assertEqual(fused_res["parakeet_sherpa_onnx"].status, "WARN")
+            self.assertIn("fused HyperYap", fused_res["parakeet_sherpa_onnx"].detail)
+
 
 if __name__ == "__main__":
     unittest.main()

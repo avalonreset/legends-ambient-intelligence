@@ -11,7 +11,7 @@ legends-ambient doctor --offline --json
 ```
 
 - `legends-ambient doctor` (or `lai doctor`) executes 100% offline (`$0` local execution), checking Python 3.11+, archive root writability, optional `ffmpeg`/`ffprobe` binaries, all four pluggable ASR runtimes (`faster_whisper`, `whisper_cli`, `parakeet_nemo_cuda`, `parakeet_sherpa_onnx`) plus summary checks (`whisper_asr`, `parakeet_asr`), and mounted USB voice recorder volumes.
-- Pass `--model-dir <path>` to verify a local `whisper.cpp` GGML model directory or a local `sherpa-onnx` Parakeet ONNX model directory during diagnostics.
+- Pass `--model-dir <path>` to verify a local `whisper.cpp` GGML model directory or a local `sherpa-onnx` Parakeet ONNX model directory during diagnostics (add `--allow-custom-model` to validate non-allowlisted custom model directories).
 - Check known SHA-256 archive state and mounted hardware volumes with:
 
 ```bash
@@ -34,7 +34,7 @@ Core package installation (`pip install .`) keeps `dependencies = []` (Python 3.
 
 | Command | Purpose | Mutates Local State / Network |
 | --- | --- | --- |
-| `legends-ambient [--archive-root <dir>] doctor [--offline] [--device-label <label>] [--model-dir <dir>] [--json \| --text]` | Run offline readiness checks across Python, archive storage, audio tools, `faster_whisper`, `whisper_cli`, `parakeet_nemo_cuda`, `parakeet_sherpa_onnx`, and USB hardware | Read-only (ensures archive root dir exists) |
+| `legends-ambient [--archive-root <dir>] doctor [--offline] [--device-label <label>] [--model-dir <dir>] [--allow-custom-model] [--json \| --text]` | Run offline readiness checks across Python, archive storage, audio tools, `faster_whisper`, `whisper_cli`, `parakeet_nemo_cuda`, `parakeet_sherpa_onnx`, and USB hardware (`--archive-root` is accepted before or after any subcommand) | Read-only (ensures archive root dir exists) |
 | `legends-ambient [--archive-root <dir>] status [--device-label <label>]` | Show archive root, count of deduplicated SHA-256 hashes, and USB volume mount state | Read-only |
 | `legends-ambient [--archive-root <dir>] ingest (--source <dir> \| --device) [--device-label <label>] [--slug <slug>] [--what-if] [--eject] [--max-files 150] [--max-bytes 2147483648]` | Non-destructively discover audio files, deduplicate by SHA-256 against archive manifests, copy new files into a dated package (`manifest.json`, `SHA256SUMS.txt`), and optionally dismount USB media | Writes archive package (`--what-if` is read-only) |
 | `legends-ambient [--archive-root <dir>] transcribe <target_dir_or_file> [--backend whisper\|whisper-cli\|parakeet\|parakeet-onnx\|mock] [--model <name>] [--model-dir <dir>] [--offline] [--allow-custom-model] [--overwrite]` | Transcribe an archived session package or single audio file into `transcripts/` (`TXT`, `JSON`, `SRT`, `VTT`, `words.json`, and `index.md`) | Writes transcript sidecars (`$0` local inference) |
@@ -47,8 +47,8 @@ Both `legends-ambient-intelligence` (passive batch/USB audio ingestion) and `leg
 
 | `legends-ambient-intelligence` NeMo ID | Shared ONNX INT8 IDs (`legends-hyperyap` & `sherpa-onnx`) | Language Scope | Runtime Notes |
 | --- | --- | --- | --- |
-| `nvidia/parakeet-tdt-0.6b-v3` (default) | `parakeet-tdt-0.6b-v3-int8`, `sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8` | Multilingual | Auto-falls back to local v3 ONNX weights via `sherpa-onnx` when CUDA/NeMo is absent |
-| `nvidia/parakeet-tdt-0.6b-v2` | `parakeet-tdt-0.6b-v2-smcleod-int8`, `parakeet-tdt-0.6b-v2-int8`, `sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8` | English-focused | Aligned with HyperYap's pinned v2 INT8 model ID |
+| `nvidia/parakeet-tdt-0.6b-v3` (default) | `parakeet-tdt-0.6b-v3`, `parakeet-tdt-0.6b-v3-int8`, `sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8` | Multilingual | Auto-falls back to local v3 ONNX weights via `sherpa-onnx` when CUDA/NeMo is absent |
+| `nvidia/parakeet-tdt-0.6b-v2` | `parakeet-tdt-0.6b-v2`, `parakeet-tdt-0.6b-v2-smcleod-int8`, `parakeet-tdt-0.6b-v2-int8`, `sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8` | English-focused | Aligned with HyperYap's pinned v2 INT8 model ID and standard split ONNX cache names |
 | None (HyperYap ONNX pilot) | `parakeet-unified-en-0.6b-smoothquant-pilot-int8` | English-focused | Allowlisted for ONNX parity |
 
 - **ONNX layout note**: `sherpa-onnx` requires split transducer ONNX weights (`encoder(.int8).onnx`, `decoder(.int8).onnx`, `joiner(.int8).onnx`, and `tokens.txt`), whereas `legends-hyperyap` uses fused `decoder_joint-model.int8.onnx` + `vocab.txt`. If pointed at a fused HyperYap directory, `legends-ambient` reports the layout mismatch clearly instead of crashing with an opaque ONNX error.

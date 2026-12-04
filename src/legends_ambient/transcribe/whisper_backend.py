@@ -113,6 +113,7 @@ def resolve_whisper_cli_model(
     model_dir: Optional[Path] = None,
     model_path: Optional[Path] = None,
     allow_custom_model: bool = False,
+    any_allowlisted: bool = False,
 ) -> Optional[Path]:
     """Resolve and validate a local whisper.cpp GGML .bin model file.
 
@@ -135,6 +136,14 @@ def resolve_whisper_cli_model(
     candidate_names: list[str] = []
     if model_name in ALLOWED_WHISPER_MODELS:
         candidate_names.extend(f"ggml-{model_name}{suffix}.bin" for suffix in _GGML_QUANT_SUFFIXES)
+        if any_allowlisted:
+            seen = set(candidate_names)
+            for fallback_model in sorted(ALLOWED_WHISPER_MODELS):
+                for suffix in _GGML_QUANT_SUFFIXES:
+                    name = f"ggml-{fallback_model}{suffix}.bin"
+                    if name not in seen:
+                        candidate_names.append(name)
+                        seen.add(name)
     elif allow_custom_model:
         candidate_path = Path(model_name)
         if candidate_path.suffix.lower() == ".bin" and candidate_path.exists():
@@ -200,13 +209,20 @@ def detect_whisper_runtimes(
 
     cli_model: Optional[Path] = None
     cli_model_error: Optional[str] = None
-    if cli_bin is not None or model_dir is not None or model_path is not None:
+    if (
+        cli_bin is not None
+        or model_dir is not None
+        or model_path is not None
+        or get_default_whisper_model_dir() is not None
+        or get_default_whisper_cli_model() is not None
+    ):
         try:
             cli_model = resolve_whisper_cli_model(
                 model_name=model_name,
                 model_dir=model_dir,
                 model_path=model_path,
                 allow_custom_model=allow_custom_model,
+                any_allowlisted=True,
             )
         except (ValueError, FileNotFoundError, OSError) as exc:
             cli_model_error = str(exc)

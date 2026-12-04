@@ -9,13 +9,20 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 ### Added
 - Added modern `whisper-cli` (`ggml-org/whisper.cpp v1.9.6`) detection and safe non-shell invocation (`--backend whisper-cli` and automatic fallback under `--backend whisper`) with strict argument validation, allowlisted GGML model resolution (`--model-dir`, `LEGENDS_AMBIENT_WHISPER_MODEL_DIR`, `LEGENDS_AMBIENT_WHISPER_CLI_MODEL`), and bounded stdout/stderr/JSON capture.
 - Added optional CPU/ONNX Parakeet backend via `sherpa-onnx` (`[parakeet-onnx]` extra pinned to `sherpa-onnx>=2.0.0,<3`) with automatic fallback from NVIDIA NeMo CUDA on CPU-only machines and explicit `--backend parakeet-onnx` / `SherpaOnnxParakeetTranscriber` support.
-- Added shared Parakeet ASR allowlist parity with `legends-hyperyap` (`nvidia/parakeet-tdt-0.6b-v3`, `nvidia/parakeet-tdt-0.6b-v2`, `parakeet-tdt-0.6b-v2-smcleod-int8`, `parakeet-tdt-0.6b-v3-int8`, `parakeet-unified-en-0.6b-smoothquant-pilot-int8`, and `sherpa-onnx-nemo-parakeet-tdt-0.6b-v2/v3-int8`) with fail-closed symlink, reparse-point, stub, and HTML error-page refusal.
-- Upgraded `legends-ambient doctor` to report honest readiness across all four pluggable ASR runtimes (`faster_whisper`, `whisper_cli`, `parakeet_nemo_cuda`, `parakeet_sherpa_onnx`) alongside summary checks (`whisper_asr`, `parakeet_asr`) and optional `--model-dir` verification.
+- Added shared Parakeet ASR allowlist parity with `legends-hyperyap` (`nvidia/parakeet-tdt-0.6b-v3`, `nvidia/parakeet-tdt-0.6b-v2`, `parakeet-tdt-0.6b-v2`, `parakeet-tdt-0.6b-v3`, `parakeet-tdt-0.6b-v2-smcleod-int8`, `parakeet-tdt-0.6b-v2-int8`, `parakeet-tdt-0.6b-v3-int8`, `parakeet-unified-en-0.6b-smoothquant-pilot-int8`, and `sherpa-onnx-nemo-parakeet-tdt-0.6b-v2/v3-int8`) with fail-closed symlink, reparse-point, stub, and HTML error-page refusal.
+- Upgraded `legends-ambient doctor` to report honest readiness across all four pluggable ASR runtimes (`faster_whisper`, `whisper_cli`, `parakeet_nemo_cuda`, `parakeet_sherpa_onnx`) alongside summary checks (`whisper_asr`, `parakeet_asr`), optional `--model-dir` verification, and `--allow-custom-model`.
 
 ### Changed
 - Bounded the optional `[whisper]` extra in `pyproject.toml` to `faster-whisper>=1.0.0,<2` to prevent silent major-version breakage across upstream `ctranslate2` releases while preserving zero mandatory core runtime dependencies (`dependencies = []`).
+- Accepted `--archive-root` both before and after CLI subcommands without clobbering a top-level value when omitted on the subcommand.
 - Enforced LF normalization via `* text=auto eol=lf` in `.gitattributes`.
 - Updated `docs/AGENT-RECIPE.md`, `README.md`, `THIRD_PARTY_NOTICES.md`, `AGENTS.md`, and `CITATION.cff` with multi-backend ASR setup, `whisper-cli`, CPU ONNX Parakeet, and `legends-hyperyap` ASR parity documentation.
+
+### Fixed
+- Fixed `recover` split-rollover boundary calculation on non-UTC hosts by interpreting naive hardware-filename timestamps in the host's local timezone before converting to UTC while leaving timezone-aware ISO timestamps untouched.
+- Fixed `doctor --model-dir` silently hiding `whisper_cli` GGML model discovery (`INFO`) and symlink/HTML validation errors (`WARN`) when `whisper-cli` is absent from `PATH`.
+- Fixed `transcribe --backend parakeet-onnx` masking specific `--model-dir` validation errors (untrusted directory, fused HyperYap layout, symlink/junction, HTML stub) behind a generic unavailable message when `sherpa-onnx` is installed.
+- Surfaced explicit symlink/junction refusal errors on `ingest --source` and `recover --source`.
 
 ## [0.1.7] - 2026-12-02
 

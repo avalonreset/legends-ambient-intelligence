@@ -31,11 +31,13 @@ class Doctor:
         device_label: Optional[str] = None,
         offline: bool = False,
         model_dir: Optional[Path] = None,
+        allow_custom_model: bool = False,
     ) -> None:
         self.archive_root = archive_root or get_default_archive_root()
         self.device_label = device_label or get_default_device_label()
         self.offline = offline
         self.model_dir = model_dir
+        self.allow_custom_model = allow_custom_model
 
     def run_all(self) -> list[CheckResult]:
         results: list[CheckResult] = []
@@ -70,7 +72,10 @@ class Doctor:
             results.append(CheckResult("audio_tools", "WARN", f"Missing {', '.join(missing)} on PATH"))
 
         # 4. Whisper ASR runtimes (faster_whisper, whisper_cli, legacy whisper)
-        w_status = detect_whisper_runtimes(model_dir=self.model_dir)
+        w_status = detect_whisper_runtimes(
+            model_dir=self.model_dir,
+            allow_custom_model=self.allow_custom_model,
+        )
         if w_status.faster_whisper_installed:
             ver_suffix = f" ({w_status.faster_whisper_version})" if w_status.faster_whisper_version else ""
             results.append(CheckResult("faster_whisper", "OK", f"faster-whisper installed{ver_suffix}"))
@@ -113,12 +118,51 @@ class Doctor:
                     )
                 )
         elif w_status.whisper_legacy_bin:
+            if w_status.whisper_cli_model_error:
+                results.append(
+                    CheckResult(
+                        "whisper_cli",
+                        "WARN",
+                        f"Legacy whisper CLI found ({w_status.whisper_legacy_bin}); "
+                        "whisper-cli not found on PATH and configured GGML model path failed validation: "
+                        f"{w_status.whisper_cli_model_error}",
+                    )
+                )
+            elif w_status.whisper_cli_model is not None:
+                results.append(
+                    CheckResult(
+                        "whisper_cli",
+                        "OK",
+                        f"Legacy whisper CLI found ({w_status.whisper_legacy_bin}); "
+                        "whisper-cli (whisper.cpp) not found on PATH, though local GGML model was found "
+                        f"({w_status.whisper_cli_model})",
+                    )
+                )
+            else:
+                results.append(
+                    CheckResult(
+                        "whisper_cli",
+                        "OK",
+                        f"Legacy whisper CLI found ({w_status.whisper_legacy_bin}); "
+                        "whisper-cli (whisper.cpp) not found on PATH",
+                    )
+                )
+        elif w_status.whisper_cli_model_error:
             results.append(
                 CheckResult(
                     "whisper_cli",
-                    "OK",
-                    f"Legacy whisper CLI found ({w_status.whisper_legacy_bin}); "
-                    "whisper-cli (whisper.cpp) not found on PATH",
+                    "WARN",
+                    "whisper-cli not found on PATH and configured GGML model path failed validation: "
+                    f"{w_status.whisper_cli_model_error}",
+                )
+            )
+        elif w_status.whisper_cli_model is not None:
+            results.append(
+                CheckResult(
+                    "whisper_cli",
+                    "INFO",
+                    "whisper-cli (whisper.cpp) not found on PATH, though local GGML model was found "
+                    f"({w_status.whisper_cli_model}); install whisper-cli to enable it",
                 )
             )
         else:
@@ -159,6 +203,14 @@ class Doctor:
                     f"Active Whisper runtime: whisper_legacy_cli ({w_status.whisper_legacy_bin})",
                 )
             )
+        elif w_status.whisper_cli_model_error:
+            results.append(
+                CheckResult(
+                    "whisper_asr",
+                    "WARN",
+                    "Whisper CLI model path failed validation (see whisper_cli)",
+                )
+            )
         else:
             results.append(
                 CheckResult(
@@ -169,7 +221,10 @@ class Doctor:
             )
 
         # 5. Parakeet ASR runtimes (parakeet_nemo_cuda and parakeet_sherpa_onnx)
-        p_status = detect_parakeet_runtimes(onnx_model_dir=self.model_dir)
+        p_status = detect_parakeet_runtimes(
+            onnx_model_dir=self.model_dir,
+            allow_custom_model=self.allow_custom_model,
+        )
         if p_status.nemo_cuda_ready:
             results.append(
                 CheckResult(

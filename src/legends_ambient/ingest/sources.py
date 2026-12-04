@@ -59,6 +59,7 @@ class AudioFile:
         sha256 = compute_file_sha256(resolved)
         mtime = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat()
         rec_start = parse_recording_timestamp(resolved.name)
+        # Hardware recorder filenames encode local wall-clock time without a timezone offset.
         rec_start_iso = rec_start.isoformat() if rec_start else None
 
         return cls(

@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from legends_ambient.cli import main
+from legends_ambient.cli import build_parser, main
 
 
 def _run(argv):
@@ -416,6 +416,194 @@ class TestCliDoctorStatus(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(SystemExit):
                 _run(["--archive-root", tmp, "doctor", "--json", "--text"])
+
+    def test_archive_root_accepted_before_and_after_subcommands(self):
+        parser = build_parser()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            top_arch = tmp_path / "top_arch"
+            sub_arch = tmp_path / "sub_arch"
+            src = tmp_path / "src"
+            src.mkdir()
+            (src / "clip.wav").write_bytes(b"RIFF_CLIP")
+
+            # Verify parser preserves top-level --archive-root when omitted on subparser,
+            # and accepts --archive-root after every subcommand.
+            subcommand_invocations = [
+                ["doctor", "--offline"],
+                ["status"],
+                ["ingest", "--source", str(src), "--slug", "demo"],
+                ["transcribe", str(src), "--backend", "mock"],
+                ["recover", "--source", str(src)],
+                ["distill", str(tmp_path / "t.txt")],
+            ]
+            for sub_args in subcommand_invocations:
+                parsed_before = parser.parse_args(["--archive-root", str(top_arch), *sub_args])
+                self.assertEqual(parsed_before.archive_root, top_arch)
+
+                parsed_after = parser.parse_args([*sub_args, "--archive-root", str(sub_arch)])
+                self.assertEqual(parsed_after.archive_root, sub_arch)
+
+                parsed_both = parser.parse_args(
+                    ["--archive-root", str(top_arch), *sub_args, "--archive-root", str(sub_arch)]
+                )
+                self.assertEqual(parsed_both.archive_root, sub_arch)
+
+            # Live end-to-end CLI execution with --archive-root after `ingest` and `status`
+            code, out, err = _run([
+                "ingest", "--source", str(src), "--slug", "after-sub", "--archive-root", str(sub_arch)
+            ])
+            self.assertEqual(code, 0, err)
+            receipt = json.loads(out)
+            self.assertEqual(receipt["status"], "archived")
+            self.assertEqual(len(list(sub_arch.glob("**/manifest.json"))), 1)
+
+            code_s, out_s, err_s = _run(["status", "--archive-root", str(sub_arch)])
+            self.assertEqual(code_s, 0, err_s)
+            self.assertIn(str(sub_arch), out_s)
+            self.assertIn("Archived hashes:    1", out_s)
+
+    def test_doctor_cli_allow_custom_model_flag(self):
+        import sys
+        import types
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            custom_dir = tmp_path / "my-custom-onnx-model"
+            custom_dir.mkdir()
+            for fname in ("encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx"):
+                (custom_dir / fname).write_bytes(b"ONNX" + (b"\x07" * 128))
+            (custom_dir / "tokens.txt").write_text("<blk> 0\nhello 1\n", encoding="utf-8")
+
+            fake_sherpa = types.ModuleType("sherpa_onnx")
+            with mock.patch.dict(sys.modules, {"sherpa_onnx": fake_sherpa}):
+                code1, out1, _ = _run([
+                    "doctor", "--offline", "--json",
+                    "--archive-root", str(tmp_path / "arch"),
+                    "--model-dir", str(custom_dir),
+                ])
+                self.assertEqual(code1, 0)
+                checks1 = {c["name"]: c for c in json.loads(out1)}
+                self.assertEqual(checks1["parakeet_sherpa_onnx"]["status"], "WARN")
+                self.assertIn("Untrusted", checks1["parakeet_sherpa_onnx"]["detail"])
+
+                code2, out2, _ = _run([
+                    "doctor", "--offline", "--json",
+                    "--archive-root", str(tmp_path / "arch"),
+                    "--model-dir", str(custom_dir),
+                    "--allow-custom-model",
+                ])
+                self.assertEqual(code2, 0)
+                checks2 = {c["name"]: c for c in json.loads(out2)}
+                self.assertEqual(checks2["parakeet_sherpa_onnx"]["status"], "OK")
+                self.assertIn("my-custom-onnx-model", checks2["parakeet_sherpa_onnx"]["detail"])
+
+    def test_transcribe_parakeet_onnx_surfaces_exact_model_dir_validation_errors(self):
+        import sys
+        import types
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            wav_path = tmp_path / "clip.wav"
+            wav_path.write_bytes(b"RIFF_DUMMY")
+            fake_sherpa = types.ModuleType("sherpa_onnx")
+
+            # 1. Untrusted directory basename
+            untrusted = tmp_path / "rogue-untrusted-parakeet"
+            untrusted.mkdir()
+            for fname in ("encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx"):
+                (untrusted / fname).write_bytes(b"ONNX" + (b"\x04" * 128))
+            (untrusted / "tokens.txt").write_text("<blk> 0\n", encoding="utf-8")
+
+            with mock.patch.dict(sys.modules, {"sherpa_onnx": fake_sherpa}):
+                code, _, err = _run([
+                    "transcribe", str(wav_path),
+                    "--backend", "parakeet-onnx",
+                    "--model-dir", str(untrusted),
+                ])
+            self.assertEqual(code, 1)
+            self.assertIn("Untrusted Parakeet ONNX model directory", err)
+            self.assertNotIn("not available in this environment", err)
+
+            # 2. Fused HyperYap layout
+            fused = tmp_path / "parakeet-tdt-0.6b-v3-int8"
+            fused.mkdir()
+            (fused / "encoder-model.int8.onnx").write_bytes(b"ONNX" * 32)
+            (fused / "decoder_joint-model.int8.onnx").write_bytes(b"ONNX" * 32)
+            (fused / "vocab.txt").write_text("<blk> 0\n", encoding="utf-8")
+
+            with mock.patch.dict(sys.modules, {"sherpa_onnx": fake_sherpa}):
+                code, _, err = _run([
+                    "transcribe", str(wav_path),
+                    "--backend", "parakeet-onnx",
+                    "--model-dir", str(fused),
+                ])
+            self.assertEqual(code, 1)
+            self.assertIn("fused HyperYap ONNX layout", err)
+            self.assertIn("decoder_joint-model.int8.onnx", err)
+            self.assertNotIn("not available in this environment", err)
+
+            # 3. HTML stub disguised as ONNX component
+            html_dir = tmp_path / "parakeet-tdt-0.6b-v3"
+            html_dir.mkdir()
+            (html_dir / "encoder.int8.onnx").write_bytes(
+                b"<!DOCTYPE html><html><body>404 Not Found</body></html>" + (b" " * 64)
+            )
+            (html_dir / "decoder.int8.onnx").write_bytes(b"ONNX" + (b"\x04" * 128))
+            (html_dir / "joiner.int8.onnx").write_bytes(b"ONNX" + (b"\x04" * 128))
+            (html_dir / "tokens.txt").write_text("<blk> 0\n", encoding="utf-8")
+
+            with mock.patch.dict(sys.modules, {"sherpa_onnx": fake_sherpa}):
+                code, _, err = _run([
+                    "transcribe", str(wav_path),
+                    "--backend", "parakeet-onnx",
+                    "--model-dir", str(html_dir),
+                ])
+            self.assertEqual(code, 1)
+            self.assertIn("HTML", err)
+            self.assertNotIn("not available in this environment", err)
+
+            # 4. Symlinked inner model component inside --model-dir
+            sym_dir = tmp_path / "parakeet-tdt-0.6b-v2"
+            sym_dir.mkdir()
+            enc = sym_dir / "encoder.int8.onnx"
+            enc.write_bytes(b"ONNX" + (b"\x04" * 128))
+            (sym_dir / "decoder.int8.onnx").write_bytes(b"ONNX" + (b"\x04" * 128))
+            (sym_dir / "joiner.int8.onnx").write_bytes(b"ONNX" + (b"\x04" * 128))
+            (sym_dir / "tokens.txt").write_text("<blk> 0\n", encoding="utf-8")
+
+            with mock.patch.dict(sys.modules, {"sherpa_onnx": fake_sherpa}), mock.patch(
+                "legends_ambient.transcribe.parakeet_backend.is_symlink_or_reparse",
+                side_effect=lambda p: Path(p) == enc,
+            ):
+                code, _, err = _run([
+                    "transcribe", str(wav_path),
+                    "--backend", "parakeet-onnx",
+                    "--model-dir", str(sym_dir),
+                ])
+            self.assertEqual(code, 1)
+            self.assertIn("Refusing symlinked Parakeet ONNX", err)
+            self.assertNotIn("not available in this environment", err)
+
+    def test_ingest_and_recover_refuse_symlinked_source_explicitly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src = tmp_path / "junc_src"
+            src.mkdir()
+            with mock.patch(
+                "legends_ambient.cli.is_symlink_or_reparse",
+                side_effect=lambda p: Path(p) == src,
+            ):
+                code_i, _, err_i = _run([
+                    "ingest", "--source", str(src), "--archive-root", str(tmp_path / "arch")
+                ])
+                code_r, _, err_r = _run([
+                    "recover", "--source", str(src), "--archive-root", str(tmp_path / "arch")
+                ])
+            self.assertEqual(code_i, 1)
+            self.assertIn("Refusing symlinked source directory", err_i)
+            self.assertEqual(code_r, 1)
+            self.assertIn("Refusing symlinked source directory", err_r)
 
 
 if __name__ == "__main__":

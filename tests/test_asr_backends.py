@@ -340,7 +340,10 @@ class TestSherpaOnnxParakeetBackend(unittest.TestCase):
         self.assertIn("nvidia/parakeet-tdt-0.6b-v3", ALLOWED_NEMO_PARAKEET_MODELS)
         self.assertIn("nvidia/parakeet-tdt-0.6b-v2", ALLOWED_NEMO_PARAKEET_MODELS)
         for hyperyap_id in (
+            "parakeet-tdt-0.6b-v2",
             "parakeet-tdt-0.6b-v2-smcleod-int8",
+            "parakeet-tdt-0.6b-v2-int8",
+            "parakeet-tdt-0.6b-v3",
             "parakeet-tdt-0.6b-v3-int8",
             "parakeet-unified-en-0.6b-smoothquant-pilot-int8",
             "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8",
@@ -348,6 +351,14 @@ class TestSherpaOnnxParakeetBackend(unittest.TestCase):
         ):
             self.assertIn(hyperyap_id, ALLOWED_ONNX_PARAKEET_MODELS)
             self.assertIn(hyperyap_id, ALLOWED_PARAKEET_MODELS)
+        self.assertEqual(
+            HYPERYAP_PARAKEET_PARITY_MAP["parakeet-tdt-0.6b-v2"],
+            "nvidia/parakeet-tdt-0.6b-v2",
+        )
+        self.assertEqual(
+            HYPERYAP_PARAKEET_PARITY_MAP["parakeet-tdt-0.6b-v3"],
+            "nvidia/parakeet-tdt-0.6b-v3",
+        )
         self.assertEqual(
             HYPERYAP_PARAKEET_PARITY_MAP["parakeet-tdt-0.6b-v2-smcleod-int8"],
             "nvidia/parakeet-tdt-0.6b-v2",
@@ -571,6 +582,46 @@ class TestSherpaOnnxParakeetBackend(unittest.TestCase):
                 )
                 with self.assertRaises(ValueError):
                     auto_t.transcribe(wav_file)
+
+    def test_canonical_split_onnx_basenames_and_availability_error_capture(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            models_root = tmp_path / "parakeet-models"
+            v3_dir = _create_valid_sherpa_onnx_dir(models_root, model_id="parakeet-tdt-0.6b-v3")
+            v2_dir = _create_valid_sherpa_onnx_dir(models_root, model_id="parakeet-tdt-0.6b-v2")
+
+            validated_v3 = validate_sherpa_parakeet_model_dir(v3_dir, allow_custom_model=False)
+            self.assertEqual(validated_v3.model_id, "parakeet-tdt-0.6b-v3")
+            validated_v2 = validate_sherpa_parakeet_model_dir(v2_dir, allow_custom_model=False)
+            self.assertEqual(validated_v2.model_id, "parakeet-tdt-0.6b-v2")
+
+            fake_sherpa = types.ModuleType("sherpa_onnx")
+            with mock.patch.dict(sys.modules, {"sherpa_onnx": fake_sherpa}):
+                # Default model_name="base" with sherpa_onnx runtime resolves canonical v3 folder under parent dir.
+                t_ok = ParakeetTranscriber(
+                    model_name="base",
+                    runtime="sherpa_onnx",
+                    onnx_model_dir=models_root,
+                )
+                self.assertTrue(t_ok.is_available())
+                self.assertIsNone(t_ok.availability_error)
+
+                # Fused HyperYap inside canonical basename still fails closed and records exact error.
+                fused_v3 = tmp_path / "fused_parent" / "parakeet-tdt-0.6b-v3"
+                fused_v3.mkdir(parents=True)
+                (fused_v3 / "encoder-model.int8.onnx").write_bytes(b"ONNX" * 32)
+                (fused_v3 / "decoder_joint-model.int8.onnx").write_bytes(b"ONNX" * 32)
+                (fused_v3 / "vocab.txt").write_text("<blk> 0\n", encoding="utf-8")
+
+                t_fused = ParakeetTranscriber(
+                    model_name="base",
+                    runtime="sherpa_onnx",
+                    onnx_model_dir=fused_v3,
+                )
+                self.assertFalse(t_fused.is_available())
+                self.assertIsNotNone(t_fused.availability_error)
+                assert t_fused.availability_error is not None
+                self.assertIn("fused HyperYap ONNX layout", t_fused.availability_error)
 
 
 if __name__ == "__main__":

@@ -45,10 +45,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="Root directory for deduplicated audio archives.",
     )
 
+    # Allow --archive-root after subcommands without clobbering a top-level value when omitted.
+    archive_parent = argparse.ArgumentParser(add_help=False)
+    archive_parent.add_argument(
+        "--archive-root",
+        type=Path,
+        default=argparse.SUPPRESS,
+        help="Root directory for deduplicated audio archives.",
+    )
+
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     # doctor
-    p_doc = subparsers.add_parser("doctor", help="Check system readiness and dependencies offline.")
+    p_doc = subparsers.add_parser(
+        "doctor",
+        parents=[archive_parent],
+        help="Check system readiness and dependencies offline.",
+    )
     p_doc.add_argument("--device-label", default=get_default_device_label())
     p_doc.add_argument("--offline", action="store_true", help="Run offline readiness checks.")
     p_doc.add_argument(
@@ -57,16 +70,29 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional local ASR model directory (whisper-cli GGML or Parakeet ONNX) to verify.",
     )
+    p_doc.add_argument(
+        "--allow-custom-model",
+        action="store_true",
+        help="Allow non-allowlisted Whisper or Parakeet model directories/identifiers during validation.",
+    )
     doc_fmt = p_doc.add_mutually_exclusive_group()
     doc_fmt.add_argument("--json", action="store_true", help="Output results in JSON format.")
     doc_fmt.add_argument("--text", action="store_true", help="Output results in human-readable text format.")
 
     # status
-    p_status = subparsers.add_parser("status", help="Show archive state, known hashes, and device discovery.")
+    p_status = subparsers.add_parser(
+        "status",
+        parents=[archive_parent],
+        help="Show archive state, known hashes, and device discovery.",
+    )
     p_status.add_argument("--device-label", default=get_default_device_label())
 
     # ingest
-    p_ingest = subparsers.add_parser("ingest", help="Discover, hash, and archive new audio files safely.")
+    p_ingest = subparsers.add_parser(
+        "ingest",
+        parents=[archive_parent],
+        help="Discover, hash, and archive new audio files safely.",
+    )
     ingest_src = p_ingest.add_mutually_exclusive_group(required=True)
     ingest_src.add_argument("--source", type=Path, help="Local directory of audio files to ingest.")
     ingest_src.add_argument("--device", action="store_true", help="Auto-detect mounted USB recorder.")
@@ -88,7 +114,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     # transcribe
-    p_trans = subparsers.add_parser("transcribe", help="Transcribe an ingested package or audio file.")
+    p_trans = subparsers.add_parser(
+        "transcribe",
+        parents=[archive_parent],
+        help="Transcribe an ingested package or audio file.",
+    )
     p_trans.add_argument("target", type=Path, help="Directory containing raw audio or single audio file.")
     p_trans.add_argument(
         "--backend",
@@ -119,7 +149,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     # recover
-    p_rec = subparsers.add_parser("recover", help="Analyze prompt continuation and split rollover boundaries.")
+    p_rec = subparsers.add_parser(
+        "recover",
+        parents=[archive_parent],
+        help="Analyze prompt continuation and split rollover boundaries.",
+    )
     rec_src = p_rec.add_mutually_exclusive_group(required=True)
     rec_src.add_argument("--source", type=Path, help="Directory of audio recordings.")
     rec_src.add_argument("--device", action="store_true", help="Use mounted hardware recorder.")
@@ -129,7 +163,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--predecessor-tail", type=int, default=5, help="Minutes of predecessor tail.")
 
     # distill
-    p_dist = subparsers.add_parser("distill", help="Extract concepts and export to an Obsidian note.")
+    p_dist = subparsers.add_parser(
+        "distill",
+        parents=[archive_parent],
+        help="Extract concepts and export to an Obsidian note.",
+    )
     p_dist.add_argument("transcript", type=Path, help="Path to transcript TXT or JSON.")
     p_dist.add_argument("--vault", type=Path, help="Destination Obsidian vault directory.")
     p_dist.add_argument("--slug", help="Note filename/title slug.")
@@ -153,6 +191,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         device_label=args.device_label,
         offline=args.offline,
         model_dir=args.model_dir,
+        allow_custom_model=args.allow_custom_model,
     )
     results = doc.run_all()
     if args.json:
@@ -195,6 +234,9 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     eject_fn = None
 
     if args.source:
+        if is_symlink_or_reparse(args.source):
+            print(f"Error: Refusing symlinked source directory: {args.source}", file=sys.stderr)
+            return 1
         try:
             local_src = LocalDirectorySource(args.source)
         except ValueError as e:
@@ -292,6 +334,13 @@ def cmd_transcribe(args: argparse.Namespace) -> int:
 
     availability = getattr(transcriber, "is_available", None)
     if callable(availability) and not availability():
+        detail_error = getattr(transcriber, "availability_error", None)
+        if detail_error and (
+            args.backend == "parakeet-onnx"
+            or (args.backend == "parakeet" and args.model_dir is not None)
+        ):
+            print(f"Error: {detail_error}", file=sys.stderr)
+            return 1
         print(f"Error: Backend '{args.backend}' is not available in this environment.", file=sys.stderr)
         if args.backend == "whisper":
             print(
@@ -364,6 +413,9 @@ def cmd_recover(args: argparse.Namespace) -> int:
         return 1
     audio_files: list[AudioFile] = []
     if args.source:
+        if is_symlink_or_reparse(args.source):
+            print(f"Error: Refusing symlinked source directory: {args.source}", file=sys.stderr)
+            return 1
         try:
             local_src = LocalDirectorySource(args.source)
         except ValueError as e:

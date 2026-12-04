@@ -1,9 +1,11 @@
 """Unit tests for prompt recovery, concept extraction, and Obsidian export."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 from legends_ambient.distill.concepts import extract_distilled_candidates
 from legends_ambient.distill.obsidian_export import generate_obsidian_note
@@ -14,13 +16,13 @@ from legends_ambient.transcribe.engine import TranscriptionResult
 
 class TestDistill(unittest.TestCase):
     def test_prompt_recovery_rollover(self):
-        # File 1 closed at 10:15:00
-        # File 2 encoded timestamp is 10:15:01 (gap = 1.0s, within tolerance 2.0s)
+        # File 1 closed at 10:15:00 local wall-clock time (stored as UTC mtime)
+        # File 2 encoded hardware filename timestamp is 10:15:01 local (gap = 1.0s, within 2.0s)
         f1 = AudioFile(
             path=Path("dummy/VR26_09_24-10_00_00.WAV"),
             filename="VR26_09_24-10_00_00.WAV",
             size_bytes=1000,
-            last_modified_iso=datetime(2026, 9, 24, 10, 15, 0, tzinfo=timezone.utc).isoformat(),
+            last_modified_iso=datetime(2026, 9, 24, 10, 15, 0).astimezone(timezone.utc).isoformat(),
             sha256="HASH1",
             recording_start_iso=datetime(2026, 9, 24, 10, 0, 0).isoformat(),
         )
@@ -28,7 +30,7 @@ class TestDistill(unittest.TestCase):
             path=Path("dummy/VR26_09_24-10_15_01.WAV"),
             filename="VR26_09_24-10_15_01.WAV",
             size_bytes=1000,
-            last_modified_iso=datetime(2026, 9, 24, 10, 30, 0, tzinfo=timezone.utc).isoformat(),
+            last_modified_iso=datetime(2026, 9, 24, 10, 30, 0).astimezone(timezone.utc).isoformat(),
             sha256="HASH2",
             recording_start_iso=datetime(2026, 9, 24, 10, 15, 1).isoformat(),
         )
@@ -36,6 +38,7 @@ class TestDistill(unittest.TestCase):
         plan = analyze_prompt_recovery([f1, f2], latest_tail_minutes=15, predecessor_tail_minutes=5)
         self.assertEqual(plan.status, "include-predecessor-tail")
         self.assertTrue(plan.rollover_detected)
+        self.assertEqual(plan.boundary_gap_seconds, 1.0)
         self.assertEqual(len(plan.clip_plan), 2)
         self.assertEqual(plan.clip_plan[0].role, "predecessor-tail")
         self.assertEqual(plan.clip_plan[1].role, "latest-tail")
@@ -141,7 +144,7 @@ class TestPromptRecoveryEdge(unittest.TestCase):
             "b.wav",
             datetime(2026, 9, 24, 10, 30, 0, tzinfo=timezone.utc),
             "H2",
-            datetime(2026, 9, 24, 10, 15, 2),
+            datetime(2026, 9, 24, 10, 15, 2, tzinfo=timezone.utc),
         )
         plan = analyze_prompt_recovery([pred, latest])
         self.assertEqual(plan.boundary_gap_seconds, 2.0)
@@ -158,12 +161,133 @@ class TestPromptRecoveryEdge(unittest.TestCase):
             "b.wav",
             datetime(2026, 9, 24, 10, 30, 0, tzinfo=timezone.utc),
             "H2",
-            datetime(2026, 9, 24, 10, 15, 3),
+            datetime(2026, 9, 24, 10, 15, 3, tzinfo=timezone.utc),
         )
         plan = analyze_prompt_recovery([pred, latest])
+        self.assertEqual(plan.boundary_gap_seconds, 3.0)
         self.assertFalse(plan.rollover_detected)
         self.assertEqual(plan.status, "latest-only")
         self.assertEqual(plan.reason, "no-rollover-or-continuation-evidence")
+
+    def test_naive_local_rollover_on_non_utc_timezones(self):
+        # Negative UTC offset (EST, UTC-5): 2026-12-03 22:15:00 local == 2026-12-04 03:15:00 UTC
+        est = timezone(timedelta(hours=-5))
+        part1 = AudioFile(
+            path=Path("dummy/20261203_220000_part1.wav"),
+            filename="20261203_220000_part1.wav",
+            size_bytes=1000,
+            last_modified_iso="2026-12-04T03:15:00+00:00",
+            sha256="H1",
+            recording_start_iso="2026-12-03T22:00:00",
+        )
+        part2 = AudioFile(
+            path=Path("dummy/20261203_221500_part2.wav"),
+            filename="20261203_221500_part2.wav",
+            size_bytes=1000,
+            last_modified_iso="2026-12-04T03:30:00+00:00",
+            sha256="H2",
+            recording_start_iso="2026-12-03T22:15:00",
+        )
+        with mock.patch(
+            "legends_ambient.distill.prompt_recovery._resolve_local_tz", return_value=est
+        ):
+            plan = analyze_prompt_recovery([part1, part2])
+        self.assertEqual(plan.boundary_gap_seconds, 0.0)
+        self.assertTrue(plan.rollover_detected)
+        self.assertEqual(plan.status, "include-predecessor-tail")
+        self.assertEqual(plan.latest_file, "20261203_221500_part2.wav")
+        self.assertEqual(plan.predecessor_file, "20261203_220000_part1.wav")
+
+        # Even when predecessor lacks a filename timestamp and crosses UTC midnight, sorting stays accurate.
+        part1_no_ts = AudioFile(
+            path=Path("dummy/part1.wav"),
+            filename="part1.wav",
+            size_bytes=1000,
+            last_modified_iso="2026-12-04T03:15:00+00:00",
+            sha256="H1",
+            recording_start_iso=None,
+        )
+        with mock.patch(
+            "legends_ambient.distill.prompt_recovery._resolve_local_tz", return_value=est
+        ):
+            plan_mixed = analyze_prompt_recovery([part2, part1_no_ts])
+        self.assertEqual(plan_mixed.latest_file, "20261203_221500_part2.wav")
+        self.assertEqual(plan_mixed.predecessor_file, "part1.wav")
+        self.assertEqual(plan_mixed.boundary_gap_seconds, 0.0)
+        self.assertTrue(plan_mixed.rollover_detected)
+
+        # Positive UTC offset (JST, UTC+9): 2026-12-04 07:15:00 local == 2026-12-03 22:15:00 UTC
+        jst = timezone(timedelta(hours=9))
+        jst_p1 = AudioFile(
+            path=Path("dummy/20261204_070000_part1.wav"),
+            filename="20261204_070000_part1.wav",
+            size_bytes=1000,
+            last_modified_iso="2026-12-03T22:15:00+00:00",
+            sha256="H3",
+            recording_start_iso="2026-12-04T07:00:00",
+        )
+        jst_p2 = AudioFile(
+            path=Path("dummy/20261204_071500_part2.wav"),
+            filename="20261204_071500_part2.wav",
+            size_bytes=1000,
+            last_modified_iso="2026-12-03T22:30:00+00:00",
+            sha256="H4",
+            recording_start_iso="2026-12-04T07:15:00",
+        )
+        with mock.patch(
+            "legends_ambient.distill.prompt_recovery._resolve_local_tz", return_value=jst
+        ):
+            plan_jst = analyze_prompt_recovery([jst_p1, jst_p2])
+        self.assertEqual(plan_jst.boundary_gap_seconds, 0.0)
+        self.assertTrue(plan_jst.rollover_detected)
+        self.assertEqual(plan_jst.status, "include-predecessor-tail")
+
+    def test_timezone_aware_recording_start_is_untouched(self):
+        # Host local tz is mocked to UTC+9, but aware -05:00 and +00:00 strings keep their own offsets.
+        jst = timezone(timedelta(hours=9))
+        pred = AudioFile(
+            path=Path("dummy/a.wav"),
+            filename="a.wav",
+            size_bytes=1000,
+            last_modified_iso="2026-12-04T03:15:00+00:00",
+            sha256="H1",
+        )
+        latest_offset = AudioFile(
+            path=Path("dummy/b.wav"),
+            filename="b.wav",
+            size_bytes=1000,
+            last_modified_iso="2026-12-04T03:30:00+00:00",
+            sha256="H2",
+            recording_start_iso="2026-12-03T22:15:00-05:00",
+        )
+        with mock.patch(
+            "legends_ambient.distill.prompt_recovery._resolve_local_tz", return_value=jst
+        ):
+            plan = analyze_prompt_recovery([pred, latest_offset])
+        self.assertEqual(plan.boundary_gap_seconds, 0.0)
+        self.assertTrue(plan.rollover_detected)
+        self.assertEqual(plan.status, "include-predecessor-tail")
+
+    def test_from_path_real_local_mtime_zero_second_rollover(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            p1 = tmp_path / "20261203_220000_part1.wav"
+            p2 = tmp_path / "20261203_221500_part2.wav"
+            p1.write_bytes(b"RIFF_PART1")
+            p2.write_bytes(b"RIFF_PART2")
+
+            t_close = datetime(2026, 12, 3, 22, 15, 0).timestamp()
+            t_close_2 = datetime(2026, 12, 3, 22, 30, 0).timestamp()
+            os.utime(p1, (t_close, t_close))
+            os.utime(p2, (t_close_2, t_close_2))
+
+            a1 = AudioFile.from_path(p1)
+            a2 = AudioFile.from_path(p2)
+            plan = analyze_prompt_recovery([a1, a2])
+
+        self.assertEqual(plan.boundary_gap_seconds, 0.0)
+        self.assertTrue(plan.rollover_detected)
+        self.assertEqual(plan.status, "include-predecessor-tail")
 
     def test_missing_recording_start_skips_gap(self):
         pred = _make_audio(

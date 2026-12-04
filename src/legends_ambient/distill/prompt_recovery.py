@@ -36,6 +36,43 @@ class PromptRecoveryPlan:
     clip_plan: list[RecoveryClip]
 
 
+def _resolve_local_tz(dt: datetime):
+    """Return the host local tzinfo for a naive wall-clock datetime."""
+    return dt.astimezone().tzinfo
+
+
+def _parse_iso_to_utc_timestamp(raw_iso: str) -> float:
+    """Convert an ISO-8601 timestamp string to UTC epoch seconds.
+
+    Naive timestamps (such as hardware wall-clock filenames parsed without an
+    offset) are interpreted in the host's local timezone before converting to
+    UTC. Timezone-aware timestamps are preserved without altering their offset.
+    """
+    dt = datetime.fromisoformat(raw_iso)
+    if dt.tzinfo is None:
+        local_tz = _resolve_local_tz(dt)
+        if local_tz is not None:
+            dt = dt.replace(tzinfo=local_tz).astimezone(timezone.utc)
+        else:
+            dt = dt.astimezone().astimezone(timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    return dt.timestamp()
+
+
+def _audio_sort_key(audio: AudioFile) -> tuple[int, float, float, str]:
+    primary_raw = audio.recording_start_iso or audio.last_modified_iso
+    try:
+        primary_ts = _parse_iso_to_utc_timestamp(primary_raw)
+    except (ValueError, TypeError):
+        return (1, 0.0, 0.0, primary_raw)
+    try:
+        mtime_ts = _parse_iso_to_utc_timestamp(audio.last_modified_iso)
+    except (ValueError, TypeError):
+        mtime_ts = primary_ts
+    return (0, primary_ts, mtime_ts, audio.filename)
+
+
 def analyze_prompt_recovery(
     audio_files: Sequence[AudioFile],
     latest_transcript_text: Optional[str] = None,
@@ -47,11 +84,8 @@ def analyze_prompt_recovery(
     if not audio_files:
         raise ValueError("No audio files provided for prompt recovery analysis.")
 
-    # Sort files by recording start if available, else by last modified
-    sorted_files = sorted(
-        audio_files,
-        key=lambda f: f.recording_start_iso or f.last_modified_iso,
-    )
+    # Sort files by UTC-normalized recording start if available, else by last modified
+    sorted_files = sorted(audio_files, key=_audio_sort_key)
     latest = sorted_files[-1]
     predecessor = sorted_files[-2] if len(sorted_files) > 1 else None
 
@@ -60,10 +94,8 @@ def analyze_prompt_recovery(
 
     if predecessor and latest.recording_start_iso:
         try:
-            latest_start = datetime.fromisoformat(latest.recording_start_iso)
-            pred_mtime = datetime.fromisoformat(predecessor.last_modified_iso)
-            latest_ts = latest_start.replace(tzinfo=timezone.utc).timestamp() if latest_start.tzinfo is None else latest_start.timestamp()
-            pred_ts = pred_mtime.replace(tzinfo=timezone.utc).timestamp() if pred_mtime.tzinfo is None else pred_mtime.timestamp()
+            latest_ts = _parse_iso_to_utc_timestamp(latest.recording_start_iso)
+            pred_ts = _parse_iso_to_utc_timestamp(predecessor.last_modified_iso)
             gap = abs(latest_ts - pred_ts)
             boundary_gap_seconds = round(gap, 3)
             rollover_detected = boundary_gap_seconds <= rollover_tolerance_seconds
