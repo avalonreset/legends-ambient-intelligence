@@ -6,8 +6,7 @@
   to check your Python environment, audio tools, and ASR availability.
 - Search existing [issues](https://github.com/avalonreset/legends-ambient-intelligence/issues)
   before opening a new one.
-- For community discussion, join the
-  [AI Marketing Hub Pro](https://www.skool.com/ai-marketing-hub-pro) community.
+- Want more? Join the [private membership](https://cto-legends.com/member-portal) for members-only modules and support.
 
 ## Reporting bugs
 
