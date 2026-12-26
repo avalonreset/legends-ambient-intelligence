@@ -6,6 +6,8 @@
 [![asr](https://img.shields.io/badge/asr-faster--whisper%20%2B%20parakeet-000000?style=flat-square&labelColor=000000&color=ff0000)](pyproject.toml)
 [![license](https://img.shields.io/github/license/avalonreset/legends-ambient-intelligence?label=license&style=flat-square&labelColor=000000&color=666666)](LICENSE)
 
+[![CTO Legends Module](https://img.shields.io/badge/cto--legends-module%20spec%20%26%20handoff-ff0000?style=flat-square&labelColor=000000)](https://cto-legends.com/modules/legends-ambient-intelligence) **Live module spec & agent handoff:** [cto-legends.com/modules/legends-ambient-intelligence](https://cto-legends.com/modules/legends-ambient-intelligence) | **Free AI readiness grader:** [cto-legends.com/grade](https://cto-legends.com/grade)
+
 **Offline voice-memo and field-recording transcription CLI (`legends-ambient` and `lai`) for coding agents: archive USB voice recorders and local audio folders with non-destructive SHA-256 deduplication, run 100% offline `faster-whisper`, `whisper-cli` (`whisper.cpp`), NVIDIA NeMo Parakeet, or CPU ONNX Parakeet (`sherpa-onnx`) ASR, stitch 15-minute recorder rollovers, and distill timestamped Markdown notes and action items into your `legends-empire` Markdown vault.**
 
 ![Agent Handoff](assets/cards/r1/slot-1-agent-handoff.svg)
